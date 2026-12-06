@@ -1,8 +1,25 @@
+local function CleanupSession(Session, DestroyLoading)
+    if DestroyLoading then
+        pcall(function() if Session.LoadingScreen then Session.LoadingScreen:Destroy() end end)
+    end
+    pcall(function() if Session.RoomProtection then Session.RoomProtection:Destroy() end end)
+    local Interface = Session.Interface
+    local Library = Interface and Interface.Library
+    if Interface and type(Interface.Unload) == "function" then
+        -- The interface also owns a cursor while the library is still loading.
+        -- Its unload path marks the library before manual/UI callbacks can run.
+        pcall(function() Interface:Unload() end)
+    elseif Library and Session.CleanedLibrary ~= Library then
+        -- Game unload callbacks can use global state; never run them twice after
+        -- another session has become active.
+        Session.CleanedLibrary = Library
+        pcall(function() if type(Library.Unload) == "function" then Library:Unload() end end)
+    end
+    pcall(function() if Session.ESPLibrary then Session.ESPLibrary:Unload() end end)
+end
+
 if Abysall then
-    pcall(function()
-        if Abysall.LoadingScreen then Abysall.LoadingScreen:Destroy() end
-        if Abysall.RoomProtection then Abysall.RoomProtection:Destroy() end
-    end)
+    local PreviousSession = Abysall
     -- Onceki calistirma yarida kesilmis olabilir; sessizce donmek yerine temizle
     warn("[Abysall] onceki oturum bulundu, temizleniyor")
     -- Onceki oturumun cleanup'ini calistir. Bu olmadan:
@@ -11,13 +28,8 @@ if Abysall then
     --    hicbir sey yapmaz.
     --  - ScooterEmpire auto-drive/wheelie donguleri calismaya devam eder ve
     --    W/A/S/D tuslari basili kalir.
-    pcall(function()
-        local Lib = Abysall.Interface and Abysall.Interface.Library
-        if Lib and type(Lib.Unload) == "function" then
-            Lib:Unload()
-        end
-    end)
-    getgenv().Abysall = nil
+    CleanupSession(PreviousSession, true)
+    if getgenv().Abysall == PreviousSession then getgenv().Abysall = nil end
 end
 -- Bootstrap UI is local so even the first failed download can be displayed.
 local function CreateLoadingScreen()
@@ -376,9 +388,20 @@ function Session.FetchModules(Urls, Stage, StartProgress, EndProgress)
 end
 
 function Session.RunModule(Source, Name, ...)
+    return Session.RunModuleWithResult(Source, Name, nil, ...)
+end
+
+-- Resource-producing modules must register their result before the final guard:
+-- a module can yield during initialization and return after its session closed.
+-- Registration only owns/disposes results; normal module values stay unchanged.
+function Session.RunModuleWithResult(Source, Name, RegisterResult, ...)
+    if getgenv().Abysall ~= Session then error("Loading interrupted by another session.", 0) end
     local Chunk, Err = loadstring(Source, "@Abysall/" .. Name)
     if not Chunk then error("Could not compile " .. Name .. ": " .. tostring(Err), 0) end
-    return Chunk(...)
+    local Results = table.pack(Chunk(...))
+    if RegisterResult then RegisterResult(table.unpack(Results, 1, Results.n)) end
+    if getgenv().Abysall ~= Session then error("Loading interrupted by another session.", 0) end
+    return table.unpack(Results, 1, Results.n)
 end
 
 local function Bootstrap()
@@ -556,7 +579,7 @@ end
 
 local Ok, Err = xpcall(Bootstrap, function(Message) return debug.traceback(tostring(Message), 2) end)
 if getgenv().Abysall ~= Session then
-    Loading:Destroy()
+    CleanupSession(Session, true)
     return
 end
 if Ok then
@@ -577,13 +600,6 @@ if Ok then
 else
     Loading:Fail(Err)
     warn("[Abysall] " .. Loading.FailedStage .. ": " .. tostring(Err))
-    pcall(function() if Session.RoomProtection then Session.RoomProtection:Destroy() end end)
-    pcall(function()
-        local Library = Session.Interface and Session.Interface.Library
-        if Library and type(Library.Unload) == "function" then Library:Unload() end
-    end)
-    pcall(function()
-        if Session.ESPLibrary then Session.ESPLibrary:Unload() end
-    end)
+    CleanupSession(Session, false)
     if getgenv().Abysall == Session then getgenv().Abysall = nil end
 end

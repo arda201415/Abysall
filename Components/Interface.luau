@@ -1,4 +1,5 @@
-local UIStyle = Abysall.UILibrary == "Linoria" and "Linoria" or "Obsidian"
+local Session = Abysall
+local UIStyle = Session.UILibrary == "Linoria" and "Linoria" or "Obsidian"
 local BaseUrls = {
   Obsidian = "https://raw.githubusercontent.com/deividcomsono/Obsidian/refs/heads/main/",
   Linoria = "https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/",
@@ -17,23 +18,78 @@ local InterfaceUrls = {
 }
 if UIStyle == "Linoria" then InterfaceUrls.LinoriaCursor = AbysallUrl .. "Components/LinoriaCursor.luau" end
 
-local Report = Abysall.ReportProgress
-local RunModule = Abysall.RunModule
-local InterfaceSources = Abysall.FetchModules(InterfaceUrls, "Downloading interface", 0.5, 0.68)
-
-Report("Starting interface", UIStyle, 0.7)
-local Library, Cursor
-if UIStyle == "Linoria" then
-  Cursor = RunModule(InterfaceSources.LinoriaCursor, "LinoriaCursor")()
-  -- Keep the cursor adapter local to this library, without replacing Drawing globally.
-  Library = RunModule("local Drawing = ...\n" .. InterfaceSources.Library, UIStyle .. "/Library", Cursor.Drawing)
-  Cursor:Bind(Library)
-else
-  Library = RunModule(InterfaceSources.Library, UIStyle .. "/Library")
+local Report = Session.ReportProgress
+local RunModule = Session.RunModule
+local RunModuleWithResult = Session.RunModuleWithResult
+local Interface = { UIStyle = UIStyle }
+-- Publish ownership before the first yield, including the provisional cursor.
+Session.Interface = Interface
+local Cursor, Closed
+local function DestroyCursor()
+  if Cursor then pcall(function() Cursor:Destroy() end) end
 end
-local Interface = { UIStyle = UIStyle, Library = Library }
--- Keep a reference for cleanup if a manager or shared tab fails to initialize.
-Abysall.Interface = Interface
+
+function Interface:Unload(...)
+  Closed = true
+  if self.Library then return self.Library:Unload(...) end
+  DestroyCursor()
+end
+
+local function RegisterLibrary(Library)
+  Interface.Library = Library
+  if Cursor then Cursor:Bind(Library) end
+  local Unload = Library.Unload
+  local Unloaded = false
+  function Library:Unload(...)
+    if Unloaded then return end
+    -- Linoria keeps its OnUnload callback after calling it. Mark all unload
+    -- entry points before callbacks can reenter or a yielded bootstrap resumes.
+    Unloaded, Closed = true, true
+    Session.CleanedLibrary = Library
+    local Globals = getgenv()
+    local PreviousLibrary = Globals.Library
+    -- Restore this cursor before game/addon callbacks can yield and a new
+    -- cursor saves its mouse state. The adapter's later Destroy is a no-op.
+    DestroyCursor()
+    local Result = table.pack(pcall(Unload, self, ...))
+    if not Result[1] then
+      pcall(function() if Library.ScreenGui then Library.ScreenGui:Destroy() end end)
+    end
+    if Globals.Abysall == Session then Globals.Abysall = nil end
+    -- Obsidian clears the shared Library global even on stale cleanup. Its
+    -- delayed initialization can also republish it over the newer interface.
+    local Active = Globals.Abysall and Globals.Abysall.Interface
+    if Active and Active.Library then
+      if Active.UIStyle == "Linoria" then
+        Globals.Toggles, Globals.Options = Active.Library.Toggles, Active.Library.Options
+      else
+        Globals.Library = Active.Library
+      end
+    elseif Globals.Library == nil and PreviousLibrary ~= Library then
+      Globals.Library = PreviousLibrary
+    end
+    if not Result[1] then error(Result[2], 0) end
+    return table.unpack(Result, 2, Result.n)
+  end
+  if Closed or getgenv().Abysall ~= Session then
+    pcall(function() Interface:Unload() end)
+  end
+end
+
+local InterfaceSources = Session.FetchModules(InterfaceUrls, "Downloading interface", 0.5, 0.68)
+Report("Starting interface", UIStyle, 0.7)
+local Library
+if UIStyle == "Linoria" then
+  RunModuleWithResult(InterfaceSources.LinoriaCursor, "LinoriaCursor", function(CreateCursor)
+    Cursor = CreateCursor()
+    if Closed or getgenv().Abysall ~= Session then DestroyCursor() end
+  end)
+  -- Keep the cursor adapter local to this library, without replacing Drawing globally.
+  Library = RunModuleWithResult("local Drawing = ...\n" .. InterfaceSources.Library,
+    UIStyle .. "/Library", RegisterLibrary, Cursor.Drawing)
+else
+  Library = RunModuleWithResult(InterfaceSources.Library, UIStyle .. "/Library", RegisterLibrary)
+end
 if UIStyle == "Linoria" then
   -- Linoria exposes these tables globally; game modules use Library fields.
   Library.Toggles = getgenv().Toggles

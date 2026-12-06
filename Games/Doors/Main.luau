@@ -4022,23 +4022,113 @@ Connections.KnobFarm = Services.RunService.Heartbeat:Connect(function()
 	end
 end)
 
-local MainHook
-local OtherHook
-if Functions.CheckCompatability({"hookmetamethod", "newcclosure", "getnamecallmethod"}) then
-	MainHook = Abysall.Environment.hookmetamethod(game, "__namecall", Abysall.Environment.newcclosure(function(Self, ...)
-		local Args = { ... }
-		if Abysall and Abysall.Environment then
-			local Method = Abysall.Environment.getnamecallmethod()
+local DoorsHookStates = {}
+local DoorsHookOwner = {}
 
+local function DetachDoorsHooks()
+	for _, State in pairs(DoorsHookStates) do
+		if State.Owner == DoorsHookOwner then State.Handler, State.Owner = nil, nil end
+	end
+end
+
+local function InstallDoorsHook(Name, Handler)
+	local Shared = getgenv().AbysallDoorsHooks
+	if type(Shared) ~= "table" then
+		Shared = {}
+		getgenv().AbysallDoorsHooks = Shared
+	end
+	local State = Shared[Name]
+	if not (type(State) == "table" and State.Version == 1 and State.Installed) then
+		local Environment = Abysall.Environment
+		local GetMethod = Environment.getnamecallmethod
+		local Original
+		local GetRaw = Environment.getrawmetatable or getrawmetatable
+		if type(GetRaw) == "function" then
+			local Ok, Meta = pcall(GetRaw, game)
+			if Ok and type(Meta) == "table" then Original = rawget(Meta, Name) end
+		end
+		local Clone = Environment.clonefunction or clonefunction
+		if type(Original) == "function" then
+			local Function = Original
+			Original = nil
+			if type(Clone) == "function" then
+				local Ok, Copy = pcall(Clone, Function)
+				if Ok and type(Copy) == "function" then Original = Copy end
+			end
+		end
+		-- A raw function can be mutated in place by hookmetamethod. Only a clone
+		-- is a safe fallback if the executor does not return the original.
+		if Name == "__index" and type(Original) ~= "function" and type(Original) ~= "table" then
+			-- Preserve support for normal hookmetamethod implementations without
+			-- getrawmetatable/clonefunction; probe only a disposable table first.
+			local Probe = setmetatable({}, { __index = Environment.newcclosure(function() return nil end) })
+			local Ok, Returned = pcall(Environment.hookmetamethod, Probe, "__index", Environment.newcclosure(function() return nil end))
+			if not Ok or type(Returned) ~= "function" then
+				Library:Notify("MoveDirection hook skipped: cannot capture the original __index.")
+				return
+			end
+		end
+		State = { Version = 1, Original = Original }
+		local Wrapper
+		if Name == "__namecall" then
+			Wrapper = Environment.newcclosure(function(Self, ...)
+				local Method = GetMethod()
+				local Active = State.Handler
+				local Args
+				if Active then
+					Args = table.pack(...)
+					local Ok, Blocked = pcall(Active, Self, Method, Args)
+					if Ok and Blocked then return end
+				end
+				if type(State.Original) == "function" then
+					if Args then return State.Original(Self, table.unpack(Args, 1, Args.n)) end
+					return State.Original(Self, ...)
+				end
+				local Direct = Self[Method]
+				if type(Direct) == "function" then
+					if Args then return Direct(Self, table.unpack(Args, 1, Args.n)) end
+					return Direct(Self, ...)
+				end
+				return nil
+			end)
+		else
+			Wrapper = Environment.newcclosure(function(Self, Property)
+				local Real
+				if type(State.Original) == "function" then Real = State.Original(Self, Property)
+				else Real = State.Original[Property] end
+				local Active = State.Handler
+				if Active then
+					local Ok, Value = pcall(Active, Self, Property, Real)
+					if Ok then return Value end
+				end
+				return Real
+			end)
+		end
+		local Ok, Returned = pcall(Environment.hookmetamethod, game, Name, Wrapper)
+		if not Ok then
+			Library:Notify("Hook failed (" .. Name .. "): " .. tostring(Returned))
+			return
+		end
+		if type(Returned) == "function" or (Name == "__index" and type(Returned) == "table") then State.Original = Returned end
+		State.Installed = true
+		Shared[Name] = State
+	end
+	DoorsHookStates[Name] = State
+	State.Owner, State.Handler = DoorsHookOwner, Handler
+end
+
+if Functions.CheckCompatability({"hookmetamethod", "newcclosure", "getnamecallmethod"}) then
+	InstallDoorsHook("__namecall", function(Self, Method, Args)
 			if Self.Name == "Crouch" and Method == "FireServer" then
 				if ToggleOn("CrouchSpoof") or ToggleOn("PositionSpoof") then
 					Args[1] = true
 				end
 				Args[2] = true
+				Args.n = math.max(Args.n, 2)
 			end
 
 			if Self.Name == "ClutchHeartbeat" and Method == "FireServer" and ToggleOn("AutoHeartbeatMinigame") or Self.Name == "HideMonster" and Method == "FireServer" and ToggleOn("AutoHeartbeatMinigame") then
-				return
+				return true
 			end
 
 			if Self.Name == "MotorReplication" and Method == "FireServer" then
@@ -4046,24 +4136,22 @@ if Functions.CheckCompatability({"hookmetamethod", "newcclosure", "getnamecallme
 				if DoBypass then
 					if Floor == "Fools" or Floor == "OldHotel" then
 						Args[1] = 0 Args[2] = (Globals.SpoofOffset == 200 and 65 or -65) Args[3] = 0 Args[4] = false
+						Args.n = math.max(Args.n, 4)
 					else
 						Args[1] = -650
+						Args.n = math.max(Args.n, 1)
 					end
 				end
 			end
-		end
-		return MainHook(Self, table.unpack(Args))
-	end))
+	end)
 
-    OtherHook = Abysall.Environment.hookmetamethod(game, "__index", Abysall.Environment.newcclosure(function(Self, Property)
-        local Real = OtherHook(Self, Property)
-
+    InstallDoorsHook("__index", function(Self, Property, Real)
         if Property == "MoveDirection" and Self == Humanoid and Globals.RoomsAutoWalkActive and ToggleOn("RoomsAutoWalkSpoofFootsteps") and Floor == "Rooms" and not Character:GetAttribute("Hiding") then
             return RootPart.CFrame.LookVector
         end
         
         return Real
-    end))
+    end)
 end
 
 if Services.ReplicatedStorage:FindFirstChild("ModulesClient") then
@@ -7210,6 +7298,8 @@ LocalPlayer.CharacterAdded:Connect(function(NewCharacter)
 end)
 
 Library:OnUnload(function()
+	-- Leave later hooks installed; detach only this session's behavior.
+	DetachDoorsHooks()
 	Functions.StopVelocityManipulation()
 	pcall(function() Functions.ApplyPositionSpoof(false) end)
 	for Key, Connection in Connections do

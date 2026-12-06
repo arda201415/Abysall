@@ -5,6 +5,8 @@
 -- obfuscated script. No code from that file is copied here.
 
 local LoadStart = tick()
+-- Keep delayed callbacks and cleanup attached to their own loader execution.
+local Abysall = Abysall
 if not Abysall or not Abysall.Interface then
     warn("[Abysall] BloxFruits dogrudan calistirildi: once ana Loader (README loadstring) calistir.")
     return
@@ -68,6 +70,80 @@ local function GetRootPart()
     local Character = GetCharacter()
     if not Character then return nil end
     return Character:FindFirstChild("HumanoidRootPart") or Character:FindFirstChildWhichIsA("BasePart", true)
+end
+
+-- ESP is keyed by Instance in the shared library. Multiple toggles therefore
+-- share one rendered object, with explicit ownership and deterministic priority.
+local PlayerESPObjects, NameESPObjects, PumpkinESPObjects = {}, {}, {}
+local ESPClaims = {}
+local ESPPriority = { Player = 3, Pumpkin = 2, Name = 1 }
+
+local function RenderObjectESP(Object)
+    local Entry = ESPClaims[Object]
+    local Best, Priority = nil, 0
+    if Entry and not Unloaded and Object.Parent then
+        for Owner, Claim in pairs(Entry.Owners) do
+            if ESPPriority[Owner] > Priority then
+                Best, Priority = Claim, ESPPriority[Owner]
+            end
+        end
+    end
+    if Best then
+        Abysall.ESPLibrary:AddESP({ Object = Object, Text = Best.Text, Color = Best.Color, Player = Best.Player })
+        Abysall.ESPLibrary:UpdateObjectText(Object, Best.Text)
+        Abysall.ESPLibrary:UpdateObjectColor(Object, Best.Color)
+    else
+        Abysall.ESPLibrary:RemoveESP(Object)
+    end
+end
+
+local function ForgetObjectESP(Object)
+    local Entry = ESPClaims[Object]
+    if not Entry then return end
+    ESPClaims[Object] = nil
+    if Entry.Connection then Entry.Connection:Disconnect() end
+    PlayerESPObjects[Object], NameESPObjects[Object], PumpkinESPObjects[Object] = nil, nil, nil
+    pcall(function() Abysall.ESPLibrary:RemoveESP(Object) end)
+end
+
+local function ClaimObjectESP(Object, Owner, Text, Color, Player)
+    if Unloaded or not Object.Parent then return false end
+    local Entry = ESPClaims[Object]
+    if not Entry then
+        Entry = { Owners = {} }
+        ESPClaims[Object] = Entry
+    end
+    local Previous = Entry.Owners[Owner]
+    Entry.Owners[Owner] = { Text = Text, Color = Color, Player = Player }
+    local Ok = pcall(RenderObjectESP, Object)
+    if not Ok then
+        Entry.Owners[Owner] = Previous
+        if next(Entry.Owners) == nil then ForgetObjectESP(Object) end
+        return false
+    end
+    if not Entry.Connection then
+        Entry.Connection = Object.Destroying:Once(function() ForgetObjectESP(Object) end)
+    end
+    return true
+end
+
+local function ReleaseObjectESP(Object, Owner)
+    local Entry = ESPClaims[Object]
+    if not Entry then return end
+    Entry.Owners[Owner] = nil
+    if next(Entry.Owners) == nil then
+        ForgetObjectESP(Object)
+    else
+        pcall(RenderObjectESP, Object)
+    end
+end
+
+local function SetObjectESPColor(Object, Owner, Color)
+    local Entry = ESPClaims[Object]
+    local Claim = Entry and Entry.Owners[Owner]
+    if not Claim then return end
+    Claim.Color = Color
+    pcall(RenderObjectESP, Object)
 end
 
 local function PumpkinRoot()
@@ -198,12 +274,12 @@ local function MoveToward(Position, Delta, Blink, Speed)
     return Ok
 end
 
-local PreviousWalkSpeed
+local PreviousWalkSpeeds = setmetatable({}, { __mode = "k" })
 local function RestoreWalkSpeed()
-    local Humanoid = GetHumanoid()
-    if Humanoid and PreviousWalkSpeed then
-        pcall(function() Humanoid.WalkSpeed = PreviousWalkSpeed end)
-        PreviousWalkSpeed = nil
+    for Humanoid, Speed in pairs(PreviousWalkSpeeds) do
+        -- One destroyed character must not prevent the others from restoring.
+        pcall(function() Humanoid.WalkSpeed = Speed end)
+        PreviousWalkSpeeds[Humanoid] = nil
     end
 end
 
@@ -211,7 +287,7 @@ local function ApplyWalkSpeed()
     if not ToggleOn("BloxLoopWalkSpeed") then RestoreWalkSpeed(); return end
     local Humanoid = GetHumanoid()
     if not Humanoid or Humanoid.Health <= 0 then return end
-    if not PreviousWalkSpeed then PreviousWalkSpeed = Humanoid.WalkSpeed end
+    if PreviousWalkSpeeds[Humanoid] == nil then PreviousWalkSpeeds[Humanoid] = Humanoid.WalkSpeed end
     local Wanted = math.clamp(tonumber(Options.BloxWalkSpeed.Value) or 16, 16, 300)
     if Humanoid.WalkSpeed ~= Wanted then Humanoid.WalkSpeed = Wanted end
 end
@@ -319,31 +395,19 @@ Players:AddToggle("BloxPlayerESP", { Text = "Player ESP", Default = false })
 Toggles.BloxPlayerESP:AddColorPicker("BloxPlayerESPColor", {
     Text = "ESP Color", Default = Color3.fromRGB(255, 70, 70), Transparency = 0,
 })
-local PlayerESPObjects = {}
-
 local function AddPlayerESP(Player)
-    if Player == LocalPlayer then return end
+    if Unloaded or Player == LocalPlayer then return end
     local Character = Player.Character
     if not Character or PlayerESPObjects[Character] then return end
-    PlayerESPObjects[Character] = true
-    pcall(function()
-        Abysall.ESPLibrary:AddESP({
-            Object = Character,
-            Text = Player.Name,
-            Color = Options.BloxPlayerESPColor.Value,
-            Player = Player,
-        })
-    end)
-    Character.Destroying:Once(function()
-        PlayerESPObjects[Character] = nil
-        if Abysall and Abysall.ESPLibrary then pcall(function() Abysall.ESPLibrary:RemoveESP(Character) end) end
-    end)
+    if ClaimObjectESP(Character, "Player", Player.Name, Options.BloxPlayerESPColor.Value, Player) then
+        PlayerESPObjects[Character] = true
+    end
 end
 
 local function RemovePlayerESP(Character)
     if not PlayerESPObjects[Character] then return end
     PlayerESPObjects[Character] = nil
-    if Abysall and Abysall.ESPLibrary then pcall(function() Abysall.ESPLibrary:RemoveESP(Character) end) end
+    ReleaseObjectESP(Character, "Player")
 end
 
 OnChange("BloxPlayerESP", function(Value)
@@ -357,7 +421,7 @@ OnChange("BloxPlayerESP", function(Value)
 end)
 BindChange(Options.BloxPlayerESPColor, function(Value)
     for Character in pairs(PlayerESPObjects) do
-        pcall(function() Abysall.ESPLibrary:UpdateObjectColor(Character, Value) end)
+        SetObjectESPColor(Character, "Player", Value)
     end
 end)
 local function HookPlayer(Player)
@@ -386,7 +450,6 @@ Generic:AddInput("BloxNameFilter", {
 })
 Generic:AddLabel("Scans Models and BaseParts. Player characters are ignored.", true)
 
-local NameESPObjects = {}
 local function NameFilterValue()
     return Options.BloxNameFilter and tostring(Options.BloxNameFilter.Value or "") or ""
 end
@@ -404,6 +467,11 @@ local function MatchesNameFilter(Object)
 end
 
 local function IsGenericCandidate(Object)
+    local Ancestor = Object
+    while Ancestor and Ancestor ~= Services.Workspace do
+        if Ancestor:IsA("Model") and Services.Players:GetPlayerFromCharacter(Ancestor) then return false end
+        Ancestor = Ancestor.Parent
+    end
     if Object:IsA("Model") then
         return Object:FindFirstChildWhichIsA("BasePart", true) ~= nil
     end
@@ -417,24 +485,22 @@ end
 local function RemoveNameESP(Object)
     if not NameESPObjects[Object] then return end
     NameESPObjects[Object] = nil
-    if Abysall and Abysall.ESPLibrary then pcall(function() Abysall.ESPLibrary:RemoveESP(Object) end) end
+    ReleaseObjectESP(Object, "Name")
 end
 
 local function AddNameESP(Object)
     if NameESPObjects[Object] or not NameFilterOn() or not MatchesNameFilter(Object) or not IsGenericCandidate(Object) then return end
-    if Services.Players:GetPlayerFromCharacter(Object) then return end
-    NameESPObjects[Object] = true
-    pcall(function()
-        Abysall.ESPLibrary:AddESP({ Object = Object, Text = Object.Name, Color = Options.BloxNameFilterColor.Value })
-    end)
-    Object.Destroying:Once(function() RemoveNameESP(Object) end)
+    if ClaimObjectESP(Object, "Name", Object.Name, Options.BloxNameFilterColor.Value) then
+        NameESPObjects[Object] = true
+    end
 end
 
 local function ScanNameESP()
     if not NameFilterOn() then return end
     for _, Object in ipairs(Services.Workspace:GetDescendants()) do AddNameESP(Object) end
     for Object in pairs(NameESPObjects) do
-        if not Object.Parent or not NameFilterOn() or not MatchesNameFilter(Object) then RemoveNameESP(Object) end
+        if not Object:IsDescendantOf(Services.Workspace) or not MatchesNameFilter(Object)
+            or not IsGenericCandidate(Object) then RemoveNameESP(Object) end
     end
 end
 
@@ -456,7 +522,7 @@ BindChange(Options.BloxNameFilter, function()
 end)
 BindChange(Options.BloxNameFilterColor, function(Value)
     for Object in pairs(NameESPObjects) do
-        pcall(function() Abysall.ESPLibrary:UpdateObjectColor(Object, Value) end)
+        SetObjectESPColor(Object, "Name", Value)
     end
 end)
 
@@ -468,23 +534,17 @@ Toggles.PumpkinESP:AddColorPicker("PumpkinESPColor", {
 })
 PumpkinEsp:AddLabel("Labels pumpkin objects in Workspace.PumpkinHunt as \"Pumpkin\".", true)
 
-local PumpkinESPObjects = {}
 local function AddPumpkinESP(Object)
-    if PumpkinESPObjects[Object] then return end
-    PumpkinESPObjects[Object] = true
-    pcall(function()
-        Abysall.ESPLibrary:AddESP({ Object = Object, Text = "Pumpkin", Color = Options.PumpkinESPColor.Value })
-    end)
-    Object.Destroying:Once(function()
-        PumpkinESPObjects[Object] = nil
-        if Abysall and Abysall.ESPLibrary then pcall(function() Abysall.ESPLibrary:RemoveESP(Object) end) end
-    end)
+    if Unloaded or PumpkinESPObjects[Object] then return end
+    if ClaimObjectESP(Object, "Pumpkin", "Pumpkin", Options.PumpkinESPColor.Value) then
+        PumpkinESPObjects[Object] = true
+    end
 end
 
 local function RemovePumpkinESP(Object)
     if not PumpkinESPObjects[Object] then return end
     PumpkinESPObjects[Object] = nil
-    if Abysall and Abysall.ESPLibrary then pcall(function() Abysall.ESPLibrary:RemoveESP(Object) end) end
+    ReleaseObjectESP(Object, "Pumpkin")
 end
 
 local function ScanPumpkinESP()
@@ -492,8 +552,9 @@ local function ScanPumpkinESP()
     local Models, Parts = ScanPumpkins()
     for _, Object in ipairs(Models) do AddPumpkinESP(Object) end
     for _, Object in ipairs(Parts) do AddPumpkinESP(Object) end
+    local Root = PumpkinRoot()
     for Object in pairs(PumpkinESPObjects) do
-        if not Object.Parent then RemovePumpkinESP(Object) end
+        if not Root or not Object:IsDescendantOf(Root) then RemovePumpkinESP(Object) end
     end
 end
 
@@ -505,7 +566,7 @@ OnChange("PumpkinESP", function(Value)
 end)
 BindChange(Options.PumpkinESPColor, function(Value)
     for Object in pairs(PumpkinESPObjects) do
-        pcall(function() Abysall.ESPLibrary:UpdateObjectColor(Object, Value) end)
+        SetObjectESPColor(Object, "Pumpkin", Value)
     end
 end)
 
@@ -530,18 +591,11 @@ end))
 
 -- // Unload // --------------------------------------------------------------
 Library:OnUnload(function()
+    if Unloaded then return end
     Unloaded = true
     for _, Connection in ipairs(Connections) do pcall(function() Connection:Disconnect() end) end
     RestoreWalkSpeed()
-    for Character in pairs(PlayerESPObjects) do
-        if Abysall and Abysall.ESPLibrary then pcall(function() Abysall.ESPLibrary:RemoveESP(Character) end) end
-    end
-    table.clear(PlayerESPObjects)
-    ClearNameESP()
-    for Object in pairs(PumpkinESPObjects) do
-        if Abysall and Abysall.ESPLibrary then pcall(function() Abysall.ESPLibrary:RemoveESP(Object) end) end
-    end
-    table.clear(PumpkinESPObjects)
+    for Object in pairs(ESPClaims) do ForgetObjectESP(Object) end
     if Abysall.ESPLibrary then pcall(function() Abysall.ESPLibrary:Unload() end) end
     if type(Abysall.AddonDisablers) == "table" then
         for _, Disabler in ipairs(Abysall.AddonDisablers) do
@@ -549,7 +603,11 @@ Library:OnUnload(function()
         end
         Abysall.AddonDisablers = nil
     end
-    getgenv().Abysall = nil
+    if getgenv().Abysall == Abysall then
+        getgenv().abysall = nil
+        getgenv().mspaint = nil
+        getgenv().Abysall = nil
+    end
 end)
 
 Abysall.Interface.ApplySettingsTab(Window)

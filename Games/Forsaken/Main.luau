@@ -17,7 +17,9 @@ local ThemeManager = Abysall.Interface.ThemeManager
 
 local Toggles = Library.Toggles
 -- Toggle okumalarini nil-guvenli yapar; anahtar yoksa false doner (kutuphane sifirlanirsa cokmeyi onler)
+local Unloaded = false
 local function ToggleOn(Name)
+	if Unloaded then return false end
 	local T = Toggles and Toggles[Name]
 	if T == nil then return false end
 	return T.Value == true
@@ -225,6 +227,11 @@ end))
 
 -- // Combat: Killer arkasi //
 local BackstabBusy = false
+local BackstabGeneration = 0
+
+local function BackstabActive(Generation)
+    return Generation == BackstabGeneration and ToggleOn("KillerBackEnabled")
+end
 
 local function FindKillerHRP()
     for _, P in ipairs(Services.Players:GetPlayers()) do
@@ -240,12 +247,14 @@ local function FindKillerHRP()
 end
 
 -- Oyundaki kendi Q aksiyonunu da tetikle (varsa)
-local function FireGameKeyAction()
+local function FireGameKeyAction(IsActive)
+    if not IsActive() then return false end
     local Fired = false
     local PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     local function Scan(Root, Depth)
-        if not Root or Depth > 6 then return end
+        if not IsActive() or not Root or Depth > 6 then return end
         for _, Child in ipairs(Root:GetChildren()) do
+            if not IsActive() then return end
             if Child:IsA("GuiButton") or Child:IsA("TextButton") or Child:IsA("ImageButton") then
                 local Name = string.lower(Child.Name or "")
                 local Text = ""
@@ -261,6 +270,7 @@ local function FireGameKeyAction()
     end
     if PlayerGui then Scan(PlayerGui, 0) end
     pcall(function()
+        if not IsActive() then return end
         local VIM = Services.VirtualInputManager
         VIM:SendKeyEvent(true, Enum.KeyCode.Q, false, game)
         task.wait(0.05)
@@ -272,50 +282,59 @@ end
 
 -- Killer'in arkasina kilitlenip 2 sn takip et, sonra eski konuma don
 local function GoBehindKiller()
-    if BackstabBusy then return end
+    local Generation = BackstabGeneration
+    if BackstabBusy or not BackstabActive(Generation) then return end
     BackstabBusy = true
     task.spawn(function()
-        local Duration = 2
-        pcall(function() Duration = ToggleOn("KillerBackDuration") end)
-        local MyHRP = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-        if not MyHRP then
-            BackstabBusy = false
-            Library:Notify("Karakter yok.")
-            return
-        end
-        local KillerHRP = FindKillerHRP()
-        if not KillerHRP then
-            BackstabBusy = false
-            return
-        end
-        local Saved = MyHRP.CFrame
-        local Offset = 3
-        pcall(function() Offset = ToggleOn("KillerBackOffset") end)
-        local EndTime = tick() + Duration
-        while tick() < EndTime do
-            if not MyHRP.Parent or not KillerHRP.Parent then break end
+        local ok, err = pcall(function()
+            if not BackstabActive(Generation) then return end
+            local Duration = 2
+            pcall(function() Duration = Options.KillerBackDuration.Value end)
+            local Character = LocalPlayer.Character
+            local MyHRP = Character and Character:FindFirstChild("HumanoidRootPart")
+            if not MyHRP then
+                Library:Notify("Karakter yok.")
+                return
+            end
+            local KillerHRP = FindKillerHRP()
+            if not KillerHRP then return end
+            local Saved = MyHRP.CFrame
+            local Offset = 3
+            pcall(function() Offset = Options.KillerBackOffset.Value end)
+            local EndTime = tick() + Duration
+            while BackstabActive(Generation) and tick() < EndTime do
+                if LocalPlayer.Character ~= Character or not MyHRP.Parent or not KillerHRP.Parent then break end
+                pcall(function()
+                    local Behind = KillerHRP.CFrame * CFrame.new(0, 0, Offset)
+                    MyHRP.CFrame = CFrame.lookAt(Behind.Position, KillerHRP.Position)
+                end)
+                task.wait()
+            end
             pcall(function()
-                local Behind = KillerHRP.CFrame * CFrame.new(0, 0, Offset)
-                MyHRP.CFrame = CFrame.lookAt(Behind.Position, KillerHRP.Position)
+                if BackstabActive(Generation) and LocalPlayer.Character == Character and MyHRP.Parent then
+                    MyHRP.CFrame = Saved
+                end
             end)
-            task.wait()
-        end
-        pcall(function()
-            if MyHRP.Parent then MyHRP.CFrame = Saved end
         end)
-        BackstabBusy = false
+        if Generation == BackstabGeneration then BackstabBusy = false end
+        if not ok then warn("[Abysall] Backstab hatasi: " .. tostring(err)) end
     end)
 end
 
 local function DoBackstab()
+    if Unloaded then return end
     if not ToggleOn("KillerBackEnabled") then
         Library:Notify("Backstab kapali.")
         return
     end
+    local Generation = BackstabGeneration
     task.spawn(function()
+        if not BackstabActive(Generation) then return end
         GoBehindKiller()
-        if ToggleOn("KillerBackGameKey") then
-            FireGameKeyAction()
+        if BackstabActive(Generation) and ToggleOn("KillerBackGameKey") then
+            FireGameKeyAction(function()
+                return BackstabActive(Generation) and ToggleOn("KillerBackGameKey")
+            end)
         end
     end)
 end
@@ -326,6 +345,10 @@ Groupboxes.Combat_Killer:AddToggle("KillerBackEnabled", {
     Text = "Backstab", Default = true,
     Tooltip = "Kapaliyken backstab tusu ve butonu calismaz.",
 })
+OnChange("KillerBackEnabled", function()
+    BackstabGeneration += 1
+    BackstabBusy = false
+end)
 Groupboxes.Combat_Killer:AddToggle("KillerBackGameKey", {
     Text = "Oyun Q Butonu", Default = true,
     Tooltip = "Basilan tus ayrica oyundaki kendi Q aksiyonunu da tetikler.",
@@ -497,47 +520,95 @@ Groupboxes.Combat_Spy:AddButton({
 })
 
 local LastRecorded, LastLogAt, InternalFire, HookInstalled = nil, {}, false, false
+local SpyHookState
+local SpyOwner = {}
+
+local function DetachSpy()
+    if SpyHookState and SpyHookState.Owner == SpyOwner then
+        SpyHookState.Logger, SpyHookState.Owner = nil, nil
+    end
+end
+
+local function LogAbility(Self, Method, ...)
+    if Unloaded or InternalFire or not ToggleOn("LogAbilityArgs") then return end
+    local IsFire = Method == "FireServer" and typeof(Self) == "Instance" and Self:IsA("RemoteEvent")
+    local IsInvoke = Method == "InvokeServer" and typeof(Self) == "Instance" and Self:IsA("RemoteFunction")
+    if not (IsFire or IsInvoke) then return end
+    local Nm = Method .. " | " .. Self:GetFullName()
+    local Now = tick()
+    if not LastLogAt[Nm] or Now - LastLogAt[Nm] > 2 then
+        LastLogAt[Nm] = Now
+        local Args = table.pack(...)
+        LastRecorded = { Name = Nm, Short = Self.Name, Remote = Self, Args = Args, IsInvoke = IsInvoke }
+        print("[Abysall-Spy] " .. Nm)
+        for I = 1, Args.n do
+            local A = Args[I]
+            print("  arg" .. I .. " " .. typeof(A) .. " = " .. tostring(A):sub(1, 160))
+        end
+        Library:Notify("Kaydedildi: " .. Self.Name)
+    end
+end
 
 local function InstallSpy()
+    if Unloaded then return end
     if HookInstalled then return end
     if not CheckCompat({ "hookmetamethod", "getnamecallmethod", "newcclosure" }) then
         Library:Notify("Executor hook desteklemiyor.")
         return
     end
-    HookInstalled = true
-    local Old
-    Old = hookmetamethod(game, "__namecall", newcclosure(function(Self, ...)
-        local Method = getnamecallmethod()
-        local IsFire = Method == "FireServer" and typeof(Self) == "Instance" and Self:IsA("RemoteEvent")
-        local IsInvoke = Method == "InvokeServer" and typeof(Self) == "Instance" and Self:IsA("RemoteFunction")
-        if IsFire or IsInvoke then
-            if not InternalFire and Toggles.LogAbilityArgs and ToggleOn("LogAbilityArgs") then
-                local Nm = Method .. " | " .. Self:GetFullName()
-                local Now = tick()
-                if not LastLogAt[Nm] or Now - LastLogAt[Nm] > 2 then
-                    LastLogAt[Nm] = Now
-                    local Args = { ... }
-                    LastRecorded = { Name = Nm, Short = Self.Name, Remote = Self, Args = Args, IsInvoke = IsInvoke }
-                    print("[Abysall-Spy] " .. Nm)
-                    for I, A in ipairs(Args) do
-                        print("  arg" .. I .. " " .. typeof(A) .. " = " .. tostring(A):sub(1, 160))
-                    end
-                    Library:Notify("Kaydedildi: " .. Self.Name)
+    local Shared = getgenv().AbysallForsakenSpyHook
+    if type(Shared) == "table" and Shared.Version == 1 and Shared.Installed then
+        SpyHookState, HookInstalled = Shared, true
+    else
+        local Environment = Abysall.Environment
+        local GetMethod = Environment.getnamecallmethod
+        local State = { Version = 1 }
+        local GetRaw = Environment.getrawmetatable or getrawmetatable
+        if type(GetRaw) == "function" then
+            local Ok, Meta = pcall(GetRaw, game)
+            local Original = Ok and type(Meta) == "table" and rawget(Meta, "__namecall")
+            if type(Original) == "function" then
+                local Clone = Environment.clonefunction or clonefunction
+                if type(Clone) == "function" then
+                    local Cloned, Copy = pcall(Clone, Original)
+                    if Cloned and type(Copy) == "function" then State.Original = Copy end
                 end
             end
         end
-        return Old(Self, ...)
-    end))
+        local Wrapper = Environment.newcclosure(function(Self, ...)
+            local Method = GetMethod()
+            local Logger = State.Logger
+            if Logger then pcall(Logger, Self, Method, ...) end
+            if type(State.Original) == "function" then return State.Original(Self, ...) end
+            -- A few executors install the hook without returning the original.
+            -- Calling the method directly bypasses __namecall in that case.
+            local Direct = Self[Method]
+            if type(Direct) == "function" then return Direct(Self, ...) end
+            return nil
+        end)
+        local Ok, Original = pcall(Environment.hookmetamethod, game, "__namecall", Wrapper)
+        if not Ok then
+            Library:Notify("Hook kurulamadi: " .. tostring(Original))
+            return
+        end
+        if type(Original) == "function" then State.Original = Original end
+        State.Installed = true
+        getgenv().AbysallForsakenSpyHook = State
+        SpyHookState, HookInstalled = State, true
+    end
+    SpyHookState.Owner, SpyHookState.Logger = SpyOwner, LogAbility
 end
 OnChange("LogAbilityArgs", function(Value)
     if Value then
         InstallSpy()
         task.delay(0.5, function()
+            if not ToggleOn("LogAbilityArgs") then return end
             local Saved = LastRecorded
             local T = Instance.new("RemoteEvent")
             pcall(function() T:FireServer("abysall_hook_test") end)
             T:Destroy()
             task.wait(0.3)
+            if not ToggleOn("LogAbilityArgs") then return end
             if LastRecorded and LastRecorded.Args[1] == "abysall_hook_test" then
                 Library:Notify("Hook calisiyor, simdi ability kullan.")
             else
@@ -549,6 +620,7 @@ OnChange("LogAbilityArgs", function(Value)
 end)
 
 RefireLast = function()
+    if Unloaded then return end
     if not LastRecorded or not LastRecorded.Remote then
         Library:Notify("Once log acikken ability kullan.")
         return
@@ -557,10 +629,10 @@ RefireLast = function()
     InternalFire = true
     local Ok, Err = pcall(function()
         if LastRecorded.IsInvoke then
-            local Ret = { R:InvokeServer(table.unpack(Args)) }
+            local Ret = { R:InvokeServer(table.unpack(Args, 1, Args.n or #Args)) }
             print("[Abysall-Spy] invoke dondu, " .. #Ret .. " deger")
         else
-            R:FireServer(table.unpack(Args))
+            R:FireServer(table.unpack(Args, 1, Args.n or #Args))
         end
     end)
     InternalFire = false
@@ -1326,24 +1398,24 @@ Groupboxes.Farm_Kill:AddSlider("FarmDeathWait", {
 -- Yardimcilar
 local function ToKeyCode(Key)
     if Key == nil then return nil end
-    if type(Key) == "EnumItem" then return Key end
+    if typeof(Key) == "EnumItem" then
+        return Key.EnumType == Enum.KeyCode and Key ~= Enum.KeyCode.Unknown and Key or nil
+    end
+    if type(Key) ~= "string" or Key == "" or Key == "None" or Key == "Unbound" then return nil end
     local Code = nil
-    pcall(function() Code = Enum.KeyCode[string.upper(tostring(Key))] end)
-    return Code
+    pcall(function() Code = Enum.KeyCode[Key:gsub("^Enum%.KeyCode%.", "")] end)
+    if not Code and #Key == 1 then pcall(function() Code = Enum.KeyCode[string.upper(Key)] end) end
+    return Code ~= Enum.KeyCode.Unknown and Code or nil
 end
 
 local function GetBoundKey(Picker)
     if not Picker then return nil end
-    local State = nil
-    pcall(function() State = Picker:GetState() end)
-    if typeof(State) == "string" and State ~= "" and State ~= "None" and State ~= "Unbound" then
-        return ToKeyCode(State)
-    end
-    return nil
+    -- GetState() is the pressed/toggled boolean, not the saved binding.
+    return ToKeyCode(Picker.Value)
 end
 
-local function SimulateKey(KeyCode, PressTime)
-    if not KeyCode then return false end
+local function SimulateKey(KeyCode, PressTime, IsActive)
+    if not KeyCode or Unloaded or (IsActive and not IsActive()) then return false end
     local Name = ""
     pcall(function() Name = string.lower(KeyCode.Name) end)
     local Used = false
@@ -1357,13 +1429,15 @@ local function SimulateKey(KeyCode, PressTime)
         local VIM = Services.VirtualInputManager
         VIM:SendKeyEvent(false, KeyCode, false, game)
     end)
+    if Unloaded or (IsActive and not IsActive()) then return false end
     if Used then return true end
     -- VIM client'ta yok: oyundaki tus butonunu aktiflestir
     local PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     local Fired = false
     local function Scan(Root, Depth)
-        if not Root or Depth > 6 then return end
+        if Unloaded or (IsActive and not IsActive()) or not Root or Depth > 6 then return end
         for _, Child in ipairs(Root:GetChildren()) do
+            if Unloaded or (IsActive and not IsActive()) then return end
             if Child:IsA("GuiButton") or Child:IsA("TextButton") or Child:IsA("ImageButton") then
                 local N = string.lower(Child.Name or "")
                 local T = ""
@@ -1381,24 +1455,32 @@ local function SimulateKey(KeyCode, PressTime)
     return Fired
 end
 
-local function SimulateClick()
+local function SimulateClick(IsActive)
+    if Unloaded or (IsActive and not IsActive()) then return false end
     local Used = false
+    local X, Y = 0, 0
+    pcall(function()
+        local Loc = Services.UserInputService:GetMouseLocation()
+        X, Y = Loc.X, Loc.Y
+    end)
     pcall(function()
         local VIM = Services.VirtualInputManager
-        VIM:SendMouseButtonEvent(DISPLAY_CURSOR, MOUSE_BUTTON1, 0, true, 0, false)
+        VIM:SendMouseButtonEvent(X, Y, 0, true, game, 0)
         Used = true
     end)
     task.wait(0.05)
     pcall(function()
         local VIM = Services.VirtualInputManager
-        VIM:SendMouseButtonEvent(DISPLAY_CURSOR, MOUSE_BUTTON1, 0, false, 0, false)
+        VIM:SendMouseButtonEvent(X, Y, 0, false, game, 0)
     end)
+    if Unloaded or (IsActive and not IsActive()) then return false end
     if Used then return true end
     -- Fallback: elindeki tool'u aktiflestir
     local Char = LocalPlayer.Character
     if not Char then return false end
     local Hit = false
     for _, Item in ipairs(Char:GetChildren()) do
+        if Unloaded or (IsActive and not IsActive()) then return false end
         if Item:IsA("Tool") then
             pcall(function() Item:Activate() end)
             Hit = true
@@ -1574,11 +1656,22 @@ local function FindFarmTarget()
     return Best
 end
 
-local function LockBehind(Target, Time, Offset)
-    local HRP = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+local FarmGeneration, FarmLockGeneration = 0, 0
+local function FarmActive(Generation)
+    return Generation == FarmGeneration and ToggleOn("FarmKill")
+end
+
+OnChange("FarmBackstab", function() FarmLockGeneration += 1 end)
+
+local function LockBehind(Target, Time, Offset, Generation)
+    local Character = LocalPlayer.Character
+    local HRP = Character and Character:FindFirstChild("HumanoidRootPart")
     if not HRP then return false end
+    local LockGeneration = FarmLockGeneration
     local End = tick() + Time
     while tick() < End do
+        if not FarmActive(Generation) or not ToggleOn("FarmBackstab") or LockGeneration ~= FarmLockGeneration then return false end
+        if LocalPlayer.Character ~= Character or not FarmTargetAlive(Target) then return false end
         local Part = Target.Character and Target.Character:FindFirstChild("HumanoidRootPart")
         if not Part or not HRP.Parent or not Part.Parent then return false end
         local Hum = Target.Character:FindFirstChildOfClass("Humanoid")
@@ -1589,38 +1682,43 @@ local function LockBehind(Target, Time, Offset)
         end)
         task.wait()
     end
-    return true
+    return FarmActive(Generation)
 end
 
-local function Attack(Target, Bursts)
+local function Attack(Target, Bursts, Generation)
+    local function Active() return FarmActive(Generation) end
     local HitRange = Options.FarmHitRange and Options.FarmHitRange.Value or 10
     local MyHRP = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
     for _ = 1, Bursts do
-        if not FarmTargetAlive(Target) then return end
+        if not Active() or not FarmTargetAlive(Target) then return end
         local Part = Target.Character:FindFirstChild("HumanoidRootPart")
         if MyHRP and Part and (Part.Position - MyHRP.Position).Magnitude > HitRange then
             task.wait(0.1)
         else
-            if Toggles.FarmMB1 and ToggleOn("FarmMB1") then SimulateClick() end
+            if ToggleOn("FarmMB1") then
+                SimulateClick(function() return Active() and ToggleOn("FarmMB1") end)
+            end
+            if not Active() then return end
             if Toggles.FarmAbility and ToggleOn("FarmAbility") then
-                SimulateKey(GetBoundKey(Options.FarmAbilityKey), 0.05)
+                SimulateKey(GetBoundKey(Options.FarmAbilityKey), 0.05, function() return Active() and ToggleOn("FarmAbility") end)
             end
+            if not Active() then return end
             if Toggles.FarmAbility2 and ToggleOn("FarmAbility2") then
-                SimulateKey(GetBoundKey(Options.FarmAbilityKey2), 0.05)
+                SimulateKey(GetBoundKey(Options.FarmAbilityKey2), 0.05, function() return Active() and ToggleOn("FarmAbility2") end)
             end
+            if not Active() then return end
             if Toggles.FarmUseSpy and ToggleOn("FarmUseSpy") then RefireLast() end
             task.wait(0.2)
         end
     end
 end
 
-local KillLoopRunning = false
 OnChange("FarmKill", function(Value)
-    if Value then
-        if KillLoopRunning then return end
-        KillLoopRunning = true
+    FarmGeneration += 1
+    local Generation = FarmGeneration
+    if Value and not Unloaded then
         task.spawn(function()
-            while Toggles.FarmKill and ToggleOn("FarmKill") do
+            while FarmActive(Generation) do
                 local Target = FindFarmTarget()
                 if not Target then
                     task.wait(0.5)
@@ -1628,25 +1726,28 @@ OnChange("FarmKill", function(Value)
                     if Toggles.FarmBackstab and ToggleOn("FarmBackstab") then
                         local Time = Options.FarmBackstabTime and Options.FarmBackstabTime.Value or 2
                         local Offset = Options.FarmOffset and Options.FarmOffset.Value or 3
-                        LockBehind(Target, Time, Offset)
+                        LockBehind(Target, Time, Offset, Generation)
                     end
-                    Attack(Target, 3)
+                    if not FarmActive(Generation) then break end
+                    Attack(Target, 3, Generation)
+                    if not FarmActive(Generation) then break end
                     local WaitFor = Options.FarmDeathWait and Options.FarmDeathWait.Value or 2
                     local End = tick() + WaitFor
-                    while tick() < End and FarmTargetAlive(Target) do
-                        Attack(Target, 1)
+                    while FarmActive(Generation) and tick() < End and FarmTargetAlive(Target) do
+                        Attack(Target, 1, Generation)
                     end
                     task.wait(0.3)
                 end
             end
-            KillLoopRunning = false
         end)
-    else
-        KillLoopRunning = false
     end
 end)
 
 Library:OnUnload(function()
+    Unloaded = true
+    BackstabGeneration += 1
+    FarmGeneration += 1
+    DetachSpy()
     for _, Conn in ipairs(Connections) do
         pcall(function() Conn:Disconnect() end)
     end

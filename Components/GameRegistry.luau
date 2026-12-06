@@ -7,7 +7,7 @@ local Registry = {
             Id = "Doors", Name = "DOORS", GameIds = { 2440500124 },
             PlaceScripts = { [6516141723] = "Lobby" },
             Dependencies = { "Games/Doors/RoomProtection.luau" },
-            Updated = "2026-10-31", Coverage = "Lobby and in-game floors",
+            Updated = "2026-12-06", Coverage = "Lobby and in-game floors",
             Features = { "Entity alerts", "Player, item and entity ESP", "Early contact protection", "Puzzle helpers", "Rooms automation" },
         },
         {
@@ -34,7 +34,7 @@ local Registry = {
         {
             Id = "Forsaken", Name = "Forsaken",
             PlaceIds = { 18687417158, 83645629621104, 86454545238517, 94626476208514 },
-            Updated = "2026-10-24", Coverage = "Standard, N, VC and Randomizer places",
+            Updated = "2026-12-06", Coverage = "Standard, N, VC and Randomizer places",
             Features = { "Aim settings", "Player and item ESP", "Stamina settings", "Farming tools" },
         },
         {
@@ -87,14 +87,14 @@ local Registry = {
             Id = "DepthIncremental", Name = "Depth Incremental",
             GameIds = { 10769835283 },
             PlaceIds = { 119101118479978 },
-            Updated = "2026-11-08", Coverage = "Main game (UPD5)",
+            Updated = "2026-12-06", Coverage = "Main game (UPD5)",
             Features = { "Auto Worm Teleport", "Worm ESP" },
         },
         {
             Id = "BloxFruits", Name = "Blox Fruits",
             GameIds = { 994732206 },
             PlaceIds = { 2753915549 },
-            Updated = "2026-11-08", Coverage = "Main game and active Halloween Pumpkin Hunt",
+            Updated = "2026-12-06", Coverage = "Main game; Pumpkin Hunt when the event folder is present",
             Features = { "Player ESP", "Name-filtered item ESP", "Pumpkin ESP", "Auto Collect Pumpkin", "Movement settings" },
         },
         {

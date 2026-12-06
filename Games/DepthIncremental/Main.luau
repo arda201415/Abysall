@@ -4,6 +4,8 @@
 -- and track it with ESP. The game data layout is server-spawn dependent.
 
 local LoadStart = tick()
+-- Callbacks belong to this execution, even after another loader replaces the global.
+local Abysall = Abysall
 if not Abysall or not Abysall.Interface then
     warn("[Abysall] DepthIncremental dogrudan calistirildi: once ana Loader (README loadstring) calistir.")
     return
@@ -57,7 +59,8 @@ end
 local function GetRootPart()
     local Character = LocalPlayer.Character
     if not Character then return nil end
-    return Character:FindFirstChild("HumanoidRootPart") or Character:FindFirstChildWhichIsA("BasePart", true)
+    local Root = Character:FindFirstChild("HumanoidRootPart")
+    return Root and Root:IsA("BasePart") and Root or nil
 end
 
 local function TargetName()
@@ -78,36 +81,35 @@ local function ExactName(Name, Wanted)
 end
 
 local function IsValidTarget(Object)
-    if not Object or not Object.Parent then return false end
+    if not Object or not Object:IsDescendantOf(Services.Workspace)
+        or not NameMatches(Object.Name, TargetName()) then return false end
     if Object:IsA("Model") then
+        -- Empty/partially streamed Models still have a pivot, often at the origin.
+        -- Wait for geometry rather than teleporting to that placeholder pivot.
         return Object:FindFirstChildWhichIsA("BasePart", true) ~= nil
-            or pcall(function() return Object:GetPivot() end)
     end
     return Object:IsA("BasePart")
 end
 
 local function GetTargetPosition(Object)
+    if not IsValidTarget(Object) then return nil end
     if Object:IsA("Model") then
         local Primary = Object.PrimaryPart or Object:FindFirstChildWhichIsA("BasePart", true)
         if Primary then return Primary.Position end
-        local Ok, Pivot = pcall(function() return Object:GetPivot().Position end)
-        if Ok and Pivot then return Pivot end
     elseif Object:IsA("BasePart") then
         return Object.Position
     end
     return nil
 end
 
--- Exact matches beat case-insensitive substring matches; Models beat raw parts.
--- If several children match, keep the ancestor-most Model instead of picking a
--- child hitbox and teleporting inside it.
+-- Exact matches beat substring matches; Models win within the same match tier.
 local function ScanWormTarget()
     local Wanted = TargetName()
     if Wanted == "" then return nil end
 
     local ExactModel, ExactPart, PartialModel, PartialPart
     for _, Object in ipairs(Services.Workspace:GetDescendants()) do
-        if IsValidTarget(Object) then
+        if NameMatches(Object.Name, Wanted) and IsValidTarget(Object) then
             if Object:IsA("Model") then
                 if ExactName(Object.Name, Wanted) then
                     ExactModel = ExactModel or Object
@@ -124,25 +126,17 @@ local function ScanWormTarget()
         end
     end
 
-    return ExactModel or PartialModel or ExactPart or PartialPart
+    return ExactModel or ExactPart or PartialModel or PartialPart
 end
 
 local CurrentTarget
 local LastAutoAt = 0
-local LastTargetKey
+local LastTeleportedTarget
 local LastTargetPosition
-
-local function TargetKey(Object)
-    if not Object then return nil end
-    if Object:IsA("Model") then
-        return tostring(Object:GetFullName())
-    end
-    return tostring(Object:GetFullName())
-end
 
 local function ClearTargetState()
     CurrentTarget = nil
-    LastTargetKey = nil
+    LastTeleportedTarget = nil
     LastTargetPosition = nil
 end
 
@@ -152,13 +146,14 @@ local function RefreshTarget()
         ClearTargetState()
         return nil
     end
-    if IsValidTarget(CurrentTarget) then return CurrentTarget end
+    if IsValidTarget(CurrentTarget) and ExactName(CurrentTarget.Name, Wanted) then return CurrentTarget end
     CurrentTarget = ScanWormTarget()
     if not CurrentTarget then ClearTargetState() end
     return CurrentTarget
 end
 
 local function WormTeleport(Manual)
+    if Unloaded then return false end
     local Target = RefreshTarget()
     if not Target then
         if Manual then Library:Notify("'WormModel' was not found. Try changing Target Name.") end
@@ -181,7 +176,8 @@ local function WormTeleport(Manual)
     end)
     if Ok then
         LastAutoAt = tick()
-        LastTargetKey = TargetKey(Target)
+        -- Respawned worms may have the same full path; compare Instance identity.
+        LastTeleportedTarget = Target
         LastTargetPosition = Position
     end
     return Ok
@@ -194,9 +190,8 @@ local function MaybeAutoTeleport()
     local Position = GetTargetPosition(Target)
     if not Position then return end
 
-    local Key = TargetKey(Target)
     local Cooldown = math.max(0.1, tonumber(Options.WormTeleportCooldown.Value) or 2)
-    local Changed = Key ~= LastTargetKey
+    local Changed = Target ~= LastTeleportedTarget
     local Moved = LastTargetPosition and (Position - LastTargetPosition).Magnitude > 12
     local CooldownReady = tick() - LastAutoAt >= Cooldown
     if Changed or Moved or CooldownReady then
@@ -255,29 +250,33 @@ Visuals:AddLabel("Tracks the same target name used by Worm Target.", true)
 
 local WormESPObjects = {}
 local function RemoveWormESP(Object)
-    if not WormESPObjects[Object] then return end
+    local Connection = WormESPObjects[Object]
+    if not Connection then return end
     WormESPObjects[Object] = nil
+    Connection:Disconnect()
     if Abysall and Abysall.ESPLibrary then pcall(function() Abysall.ESPLibrary:RemoveESP(Object) end) end
 end
 
 local function AddWormESP(Object)
-    if not Object or WormESPObjects[Object] then return end
-    WormESPObjects[Object] = true
-    pcall(function()
+    if Unloaded or not IsValidTarget(Object) or WormESPObjects[Object] then return end
+    local Ok = pcall(function()
         Abysall.ESPLibrary:AddESP({
             Object = Object,
             Text = "Worm",
             Color = Options.WormESPColor.Value,
         })
     end)
-    Object.Destroying:Once(function() RemoveWormESP(Object) end)
+    if Ok then
+        WormESPObjects[Object] = Object.Destroying:Once(function() RemoveWormESP(Object) end)
+    end
 end
 
 local function ScanWormESP()
-    local Target = RefreshTarget()
+    local Active = ToggleOn("AutoWormTeleport") or ToggleOn("WormESP")
+    local Target = Active and RefreshTarget() or nil
     if ToggleOn("WormESP") and Target then AddWormESP(Target) end
     for Object in pairs(WormESPObjects) do
-        if not Object.Parent or Object ~= Target then RemoveWormESP(Object) end
+        if not IsValidTarget(Object) or Object ~= Target then RemoveWormESP(Object) end
     end
     if not ToggleOn("AutoWormTeleport") and not ToggleOn("WormESP") then
         WormStatus:SetText("Auto Worm Teleport and Worm ESP are off.")
@@ -301,7 +300,6 @@ BindChange(Options.WormESPColor, function(Value)
 end)
 BindChange(Options.WormTargetName, function()
     ClearTargetState()
-    CurrentTarget = nil
     if ToggleOn("WormESP") then
         for Object in pairs(WormESPObjects) do RemoveWormESP(Object) end
         table.clear(WormESPObjects)
@@ -309,13 +307,14 @@ BindChange(Options.WormTargetName, function()
     else
         WormStatus:SetText("Target name updated.")
     end
+    if ToggleOn("AutoWormTeleport") then WormTeleport(false) end
 end)
 OnChange("AutoWormTeleport", function(Value)
     if Value then
         WormTeleport(false)
     else
         LastAutoAt = 0
-        LastTargetKey = nil
+        LastTeleportedTarget = nil
         LastTargetPosition = nil
     end
 end)
@@ -338,11 +337,10 @@ end))
 
 -- // Unload // --------------------------------------------------------------
 Library:OnUnload(function()
+    if Unloaded then return end
     Unloaded = true
     for _, Connection in ipairs(Connections) do pcall(function() Connection:Disconnect() end) end
-    for Object in pairs(WormESPObjects) do
-        if Abysall and Abysall.ESPLibrary then pcall(function() Abysall.ESPLibrary:RemoveESP(Object) end) end
-    end
+    for Object in pairs(WormESPObjects) do RemoveWormESP(Object) end
     table.clear(WormESPObjects)
     if Abysall.ESPLibrary then pcall(function() Abysall.ESPLibrary:Unload() end) end
     if type(Abysall.AddonDisablers) == "table" then
@@ -351,9 +349,11 @@ Library:OnUnload(function()
         end
         Abysall.AddonDisablers = nil
     end
-    pcall(function() getgenv().abysall = nil end)
-    pcall(function() getgenv().mspaint = nil end)
-    getgenv().Abysall = nil
+    if getgenv().Abysall == Abysall then
+        getgenv().abysall = nil
+        getgenv().mspaint = nil
+        getgenv().Abysall = nil
+    end
 end)
 
 Abysall.Interface.ApplySettingsTab(Window)

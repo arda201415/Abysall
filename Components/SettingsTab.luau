@@ -1,7 +1,9 @@
+local Session = Abysall
+
 return function(Window)
 	local function CloneReference(Object)
-		if Abysall and Abysall.Environment.cloneref then
-			return Abysall.Environment.cloneref(Object)
+		if Session.Environment.cloneref then
+			return Session.Environment.cloneref(Object)
 		else
 			return Object
 		end
@@ -13,9 +15,9 @@ return function(Window)
 		end
 	})
 
-	local Library = Abysall.Interface.Library
-	local SaveManager = Abysall.Interface.SaveManager
-	local ThemeManager = Abysall.Interface.ThemeManager
+	local Library = Session.Interface.Library
+	local SaveManager = Session.Interface.SaveManager
+	local ThemeManager = Session.Interface.ThemeManager
 	
 	local Toggles = Library.Toggles
 	local Options = Library.Options
@@ -23,12 +25,12 @@ return function(Window)
 	-- Obsidian fork'umuzda eksik olan makefolder adimini burada kapat:
 	-- config klasorleri yoksa SaveManager listesi/autoload sessizce olur.
 	pcall(function()
-		local Env = Abysall.Environment
+		local Env = Session.Environment
 		if Env.makefolder and Env.isfolder then
 			local Paths = {
 				"Abysall",
-				"Abysall/" .. tostring(Abysall.SavePath),
-				"Abysall/" .. tostring(Abysall.SavePath) .. "/settings",
+				"Abysall/" .. tostring(Session.SavePath),
+				"Abysall/" .. tostring(Session.SavePath) .. "/settings",
 				"Abysall/themes",
 				"Abysall/themes/settings",
 			}
@@ -48,7 +50,7 @@ return function(Window)
 			Library.KeybindFrame.Visible = value
 		end,
 	})
-	if Abysall.Interface.UIStyle ~= "Linoria" then
+	if Session.Interface.UIStyle ~= "Linoria" then
 		MenuGroup:AddToggle("ShowCustomCursor", {
 			Text = "Custom Cursor",
 			Default = false,
@@ -62,18 +64,18 @@ return function(Window)
 	-- Abysall/UserData.json, so it is deliberately excluded from save configs.
 	MenuGroup:AddToggle("SendAnonymousStats", {
 		Text = "Send anonymous stats",
-		Default = Abysall.Telemetry ~= false,
+		Default = Session.Telemetry ~= false,
 		Tooltip = "Sends your Roblox username, executor name, game name and place ID, and execution count to the hub's analytics endpoint. No IP address or hardware ID is collected. Changes apply the next time you run the loader.",
 		Callback = function(Value)
-			if type(Abysall.SetTelemetry) ~= "function" then return end
-			local Ok, Err = Abysall.SetTelemetry(Value)
+			if type(Session.SetTelemetry) ~= "function" then return end
+			local Ok, Err = Session.SetTelemetry(Value)
 			if not Ok then
 				Library:Notify("Stats preference applied for this run but could not be saved: " .. tostring(Err))
 			end
 		end,
 	})
 
-	local SelectedStyle = Abysall.UILibrary
+	local SelectedStyle = Session.UILibrary
 	MenuGroup:AddDropdown("UILibrary", {
 		Text = "UI Style",
 		Tooltip = "Style changes apply the next time you run the script.",
@@ -81,17 +83,17 @@ return function(Window)
 			"Obsidian",
 			"Linoria"
 		},
-		Default = (Abysall.UILibrary == "Linoria" and 2 or 1),
+		Default = (Session.UILibrary == "Linoria" and 2 or 1),
 		Callback = function(Value)
 			if Value == SelectedStyle then return end
-			local Ok, Err = Abysall.SetUIStyle(Value)
+			local Ok, Err = Session.SetUIStyle(Value)
 			if not Ok then
 				Options.UILibrary:SetValue(SelectedStyle)
 				Library:Notify("UI style could not be saved: " .. tostring(Err))
 				return
 			end
 			SelectedStyle = Value
-			if Value ~= Abysall.Interface.UIStyle then
+			if Value ~= Session.Interface.UIStyle then
 				Library:Notify("UI style saved. Run the script again to apply " .. Value .. ".")
 			else
 				Library:Notify("UI style saved: " .. Value .. ".")
@@ -153,7 +155,7 @@ return function(Window)
 	SaveManager:IgnoreThemeSettings()
 	SaveManager:SetIgnoreIndexes({"UILibrary", "SupportedGame", "SendAnonymousStats"})
 	ThemeManager:SetFolder("Abysall")
-	SaveManager:SetFolder("Abysall/" .. Abysall.SavePath)
+	SaveManager:SetFolder("Abysall/" .. Session.SavePath)
 	SaveManager:BuildConfigSection(SettingsTab)
 	ThemeManager:ApplyToTab(SettingsTab)
 	local OkLoad, ErrLoad = pcall(function() SaveManager:LoadAutoloadConfig() end)
@@ -166,7 +168,7 @@ return function(Window)
 	-- colors instead of flashing the built-in blue.
 	pcall(function()
 		local Scheme = Library.Scheme
-		if type(Scheme) ~= "table" or type(Abysall.SetLoadingPalette) ~= "function" then return end
+		if type(Scheme) ~= "table" or type(Session.SetLoadingPalette) ~= "function" then return end
 		local function Hex(Color)
 			if typeof(Color) ~= "Color3" then return nil end
 			return string.format("%02X%02X%02X",
@@ -174,7 +176,7 @@ return function(Window)
 				math.floor(math.clamp(Color.G, 0, 1) * 255 + 0.5),
 				math.floor(math.clamp(Color.B, 0, 1) * 255 + 0.5))
 		end
-		Abysall.SetLoadingPalette({
+		Session.SetLoadingPalette({
 			Accent = Hex(Scheme.AccentColor),
 			Main = Hex(Scheme.MainColor),
 			Background = Hex(Scheme.BackgroundColor),
