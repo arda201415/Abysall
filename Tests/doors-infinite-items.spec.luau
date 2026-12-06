@@ -131,12 +131,24 @@ local function vector(X)
     return setmetatable({ X = X }, { __sub = function(A, B) return { Magnitude = math.abs(A.X - B.X) } end })
 end
 
+local Superclasses = {
+    Tool = "BackpackItem", BackpackItem = "Model", Model = "PVInstance",
+    Part = "BasePart", BasePart = "PVInstance", PVInstance = "Instance",
+}
+
 local function instance(Scheduler, Class, Name, Parent)
     local Properties = { ClassName = Class, Name = Name, Enabled = true, HoldDuration = 0.8,
         MaxActivationDistance = 20, RequiresLineOfSight = true, Position = vector(0), HoldsEnded = 0 }
     local Children, Attributes, Methods = {}, {}, {}
     Properties.ChildAdded = signal(Scheduler)
-    function Methods:IsA(Kind) return Class == Kind or Kind == "Instance" or (Class == "Part" and Kind == "BasePart") end
+    function Methods:IsA(Kind)
+        local CurrentClass = Class
+        while CurrentClass do
+            if CurrentClass == Kind then return true end
+            CurrentClass = Superclasses[CurrentClass]
+        end
+        return Kind == "Instance"
+    end
     function Methods:GetChildren() return table.clone(Children) end
     function Methods:GetDescendants()
         local Result = {}
@@ -201,7 +213,7 @@ local function instance(Scheduler, Class, Name, Parent)
 end
 
 local function fixture()
-    local F = { Scheduler = scheduler(), Events = {}, Notifications = {}, Consumed = 0,
+    local F = { Scheduler = scheduler(), Events = {}, Notifications = {}, Diagnostics = {}, Consumed = 0,
         LockStarts = 0, LockCalls = 0, PickupStarts = 0, PickupCalls = 0, OtherCalls = 0,
         DropCalls = 0, Current = true, RecoverOnPickup = true, AnimationCalls = 0 }
     local S = F.Scheduler
@@ -229,30 +241,41 @@ local function fixture()
     end
     function F:MakeDrop(Settings)
         local Config = Settings or {}
-        local Drop = node("Model", Config.Name or self.Tool.Name)
+        local Item = node(Config.Class or "Model", Config.Name or self.Tool.Name)
+        local Drop = Item
+        if Config.Wrapper then
+            Drop = node(Config.Wrapper, Config.WrapperName or "ReplicatedDrop")
+            Item.Parent = Drop
+        end
         local ID = Config.ID
         if ID == nil then ID = self.Tool:GetAttribute("ID") end
         if ID == false then ID = nil end
-        Drop:SetAttribute("ID", ID)
+        Item:SetAttribute("ID", ID)
         local Part, Pickup
-        if not Config.NoPart then
-            Part = node("Part", "Handle", Drop)
+        if Item:IsA("BasePart") then
+            Part = Item
             Part.Position = vector(Config.Distance or 5)
-            if not Config.NoPrimary then Drop.PrimaryPart = Part end
+        elseif not Config.NoPart then
+            Part = node("Part", Config.PartName or "Handle", Item)
+            Part.Position = vector(Config.Distance or 5)
+            if Item:IsA("Model") and not Config.NoPrimary then Item.PrimaryPart = Part end
         end
         if not Config.NoPrompt then
-            Pickup = node("ProximityPrompt", "ModulePrompt", Part or Drop)
+            Pickup = node("ProximityPrompt", "ModulePrompt", Part or Item)
             Pickup.Enabled = Config.Enabled ~= false
         end
         Drop.Parent = self.Drops
-        return Drop, Pickup, Part
+        return Drop, Pickup, Part, Item
     end
     function F:Recover(NewTool, ID)
         local Returned = NewTool and node("Tool", self.Tool.Name) or self.Tool
-        Returned:SetAttribute("ID", ID or self.Tool:GetAttribute("ID"))
+        local ReturnedID = ID
+        if ReturnedID == nil then ReturnedID = self.Tool:GetAttribute("ID") end
+        if ReturnedID == false then ReturnedID = nil end
+        Returned:SetAttribute("ID", ReturnedID)
         self.Returned = Returned
         Returned.Parent = self.Backpack
-        if self.DropModel then self.DropModel:Destroy() end
+        if self.DropModel and self.DropModel ~= Returned then self.DropModel:Destroy() end
         return Returned
     end
     F.Raw = function(Prompt, ...)
@@ -309,6 +332,7 @@ local function fixture()
         IsCurrent = function() return F.Current end,
         GetDropRemote = function() return F.Remote end,
         Notify = function(Message) table.insert(F.Notifications, Message) end,
+        Diagnostic = function(...) table.insert(F.Diagnostics, table.pack(...)) end,
     })
     F.Functions = { InfiniteItems = F.Controller, FirePrompt = F.Raw }
     F.Functions.HasItem = function(Name, Equipped)
@@ -350,6 +374,16 @@ local function fixture()
         assert(self.Drops.ChildAdded:Count() == 0, "Drop listener leaked")
         assert(self.Lock.Enabled, "Lock prompt enabled state was not restored")
         assert(self.Consumed == 0, "One-use item was consumed by an inventory replay")
+    end
+    function F:AssertReported(Reason)
+        assert(#self.Notifications > 0 or #self.Diagnostics > 0, "No timeout report for " .. Reason)
+    end
+    function F:AssertDropReason(Reason)
+        for _, Message in ipairs(self.Notifications) do
+            if Message:find("Infinite Items: drop not confirmed (", 1, true) == 1
+                and Message:find(Reason, 1, true) then return end
+        end
+        error("Missing drop timeout reason: " .. Reason)
     end
     F.Functions.RefreshInfinitePromptHolds()
     return F
@@ -414,12 +448,198 @@ check("synchronous ChildAdded chooses a new drop and has no fixed 0.35 delay", f
     F:AssertIdle()
 end)
 
-check("wrong name, missing/wrong ID, distant and disabled drops never dispatch a lock", function()
+for _, Shape in ipairs({
+    { Label = "Tool with inherited PrimaryPart", Class = "Tool" },
+    { Label = "Tool with Handle and no PrimaryPart", Class = "Tool", NoPrimary = true },
+    { Label = "Tool with another BasePart and no PrimaryPart", Class = "Tool", NoPrimary = true, PartName = "Grip" },
+    { Label = "BasePart", Class = "Part" },
+    { Label = "Model without PrimaryPart", Class = "Model", NoPrimary = true },
+    { Label = "Folder wrapping a named Tool", Class = "Tool", Wrapper = "Folder" },
+    { Label = "Model wrapping a named Tool", Class = "Tool", Wrapper = "Model" },
+    { Label = "Folder wrapping a named Model", Class = "Model", Wrapper = "Folder" },
+    { Label = "Folder wrapping a named BasePart", Class = "Part", Wrapper = "Folder" },
+}) do
+    check("matching drop supports " .. Shape.Label, function()
+        local F = fixture()
+        local Item
+        F.OnDrop = function()
+            F.Tool.Parent = nil
+            local Part
+            F.DropModel, F.Pickup, Part, Item = F:MakeDrop(Shape)
+        end
+        assert(F:Begin())
+        if Shape.Class == "Tool" then
+            assert(Item:IsA("Tool") and Item:IsA("BackpackItem") and Item:IsA("Model") and Item:IsA("PVInstance"),
+                "Tool fixture lost its verified Model inheritance")
+            assert((Item.PrimaryPart == nil) == (Shape.NoPrimary == true), "Tool PrimaryPart fixture was incorrect")
+        end
+        F:Settle()
+        assert(F.LockCalls == 1 and F.PickupCalls == 0, "Usable " .. Shape.Label .. " did not confirm the drop")
+        F.LockHost:SetAttribute("Locked", false)
+        F:Settle()
+        assert(F.PickupCalls == 1 and F.Events[#F.Events].Prompt == F.Pickup)
+        F:AssertIdle()
+    end)
+end
+
+check("a new drop renamed after ChildAdded is reconsidered on Heartbeat", function()
+    local F = fixture()
+    F.OnDrop = function()
+        F.Tool.Parent = nil
+        F.DropModel, F.Pickup = F:MakeDrop({ Name = "PendingReplication" })
+    end
+    assert(F:Begin())
+    F:Advance(0.4)
+    assert(F.LockCalls == 0 and F.Controller:IsBusy())
+    F.DropModel.Name = F.Tool.Name
+    F:Settle()
+    assert(F.LockCalls == 1, "The initial name permanently excluded a new drop")
+    F.LockHost:SetAttribute("Locked", false)
+    F:Settle()
+    F:AssertIdle()
+end)
+
+check("a new wrapper is reconsidered when its named Tool and Handle ID replicate later", function()
+    local F = fixture()
+    local Part
+    F.OnDrop = function()
+        F.DropModel = F:Node("Folder", "PendingDrop", F.Drops)
+    end
+    assert(F:Begin())
+    F:Advance(0.4)
+    local Item = F:Node("Tool", F.Tool.Name, F.DropModel)
+    Part = F:Node("Part", "Handle", Item)
+    Part.Position = vector(4)
+    F.Pickup = F:Node("ProximityPrompt", "ModulePrompt", Part)
+    F:Advance(0.4)
+    assert(F.LockCalls == 0, "A replicated wrapper bypassed original inventory ownership")
+    Part:SetAttribute("ID", F.Tool:GetAttribute("ID"))
+    F.Tool.Parent = nil
+    F:Settle()
+    assert(F.LockCalls == 1, "Delayed nested Tool or Handle ID was never reconsidered")
+    F.LockHost:SetAttribute("Locked", false)
+    F:Settle()
+    F:AssertIdle()
+end)
+
+check("a conflicting Handle ID can replicate into an exact ID before the drop deadline", function()
+    local F = fixture()
+    local Part
+    F.OnDrop = function()
+        F.DropModel, F.Pickup, Part = F:MakeDrop({ ID = false })
+        Part:SetAttribute("ID", "pending-item")
+    end
+    assert(F:Begin())
+    F:Advance(0.4)
+    F.Tool.Parent = nil
+    F:Settle()
+    assert(F.LockCalls == 0, "The explicit pending Handle ID was treated as an absent ID")
+    Part:SetAttribute("ID", F.Tool:GetAttribute("ID"))
+    F:Settle()
+    assert(F.LockCalls == 1, "A corrected Handle ID was never reconsidered on Heartbeat")
+    F.LockHost:SetAttribute("Locked", false)
+    F:Settle()
+    F:AssertIdle()
+end)
+
+for _, Location in ipairs({ "root", "named Tool", "pickup", "handle" }) do
+    check("exact ID on " .. Location .. " outranks a missing-ID drop and normalizes numeric IDs", function()
+        local F = fixture()
+        F.Tool:SetAttribute("ID", 742)
+        local Other
+        F.OnDrop = function()
+            local Part, Item
+            local Config = { ID = false }
+            if Location == "named Tool" then Config.Class, Config.Wrapper = "Tool", "Folder" end
+            F.DropModel, F.Pickup, Part, Item = F:MakeDrop(Config)
+            local Owners = { root = F.DropModel, ["named Tool"] = Item, pickup = F.Pickup, handle = Part }
+            Owners[Location]:SetAttribute("ID", "742")
+            Other = F:MakeDrop({ ID = false })
+            F.Tool.Parent = nil
+        end
+        assert(F:Begin())
+        F:Settle()
+        assert(F.LockCalls == 1, "A normalized exact ID was not preferred over a missing ID")
+        F.LockHost:SetAttribute("Locked", false)
+        F:Settle()
+        assert(F.Events[#F.Events].Prompt == F.Pickup and Other.Parent == F.Drops,
+            "Pickup selected the missing-ID candidate instead of the exact match")
+        F:AssertIdle()
+    end)
+end
+
+check("numeric dropped IDs also match an original string ID", function()
+    local F = fixture()
+    F.Tool:SetAttribute("ID", "742")
+    F.OnDrop = function()
+        F.DropModel, F.Pickup = F:MakeDrop({ ID = 742 })
+        F.Tool.Parent = nil
+    end
+    assert(F:Begin())
+    F:Settle()
+    assert(F.LockCalls == 1, "Numeric drop ID did not match its string representation")
+    F.LockHost:SetAttribute("Locked", false)
+    F:Settle()
+    F:AssertIdle()
+end)
+
+check("a unique new missing-ID drop waits until the original leaves Character and Backpack", function()
+    local F = fixture()
+    F.OnDrop = function() F.DropModel, F.Pickup = F:MakeDrop({ ID = false }) end
+    assert(F:Begin())
+    F:Advance(0.4)
+    assert(F.LockCalls == 0, "Missing-ID drop authorized use while the original remained equipped")
+    F.Tool.Parent = F.Backpack
+    F:Advance(0.4)
+    assert(F.LockCalls == 0, "Missing-ID drop authorized use while the original remained in Backpack")
+    F.Tool.Parent = nil
+    F:Settle()
+    assert(F.LockCalls == 1, "Unique nearby missing-ID drop was rejected after original inventory departure")
+    F.LockHost:SetAttribute("Locked", false)
+    F:Settle()
+    assert(F.PickupCalls == 1)
+    F:AssertIdle()
+end)
+
+check("multiple new missing-ID drops remain ambiguous until only one remains", function()
+    local F = fixture()
+    local Other
+    F.OnDrop = function()
+        F.DropModel, F.Pickup = F:MakeDrop({ ID = false })
+        Other = F:MakeDrop({ ID = false })
+        F.Tool.Parent = nil
+    end
+    assert(F:Begin())
+    F:Advance(0.4)
+    assert(F.LockCalls == 0 and F.Controller:IsBusy(), "Ambiguous missing-ID drops authorized use")
+    Other:Destroy()
+    F:Settle()
+    assert(F.LockCalls == 1, "The remaining unique missing-ID drop was not reconsidered")
+    F.LockHost:SetAttribute("Locked", false)
+    F:Settle()
+    F:AssertIdle()
+end)
+
+for _, ID in ipairs({ false, "requested-item" }) do
+    check("an old same-name drop cannot authorize use, ID=" .. tostring(ID), function()
+        local F = fixture()
+        local Existing, ExistingPickup = F:MakeDrop({ ID = ID })
+        F.OnDrop = function() F.Tool.Parent = nil end
+        assert(F:Begin())
+        F:Advance(2.75)
+        assert(F.Controller:IsBusy() and F.LockCalls == 0)
+        F:Advance(0.25)
+        assert(F.LockCalls == 0 and F.PickupCalls == 0 and Existing.Parent == F.Drops and ExistingPickup.Enabled,
+            "An old drop was accepted without a new replicated drop")
+        F:AssertReported("no new drop")
+        F:AssertIdle()
+    end)
+end
+
+check("wrong name, wrong ID, distant and disabled drops never dispatch a lock", function()
     local F = fixture()
     F.OnDrop = function()
         F:MakeDrop({ Name = "SkeletonKey" })
-        local Missing = F:MakeDrop()
-        Missing:SetAttribute("ID", nil)
         F:MakeDrop({ ID = "someone-else" })
         F:MakeDrop({ Distance = 30.01 })
         F:MakeDrop({ Enabled = false })
@@ -428,6 +648,119 @@ check("wrong name, missing/wrong ID, distant and disabled drops never dispatch a
     F:Begin()
     F:Advance(3.1)
     assert(F.LockCalls == 0 and F.PickupCalls == 0 and #F.Notifications > 0)
+    F:AssertIdle()
+end)
+
+for _, Location in ipairs({ "root", "pickup", "handle" }) do
+    check("an explicit different ID on " .. Location .. " rejects an otherwise matching drop", function()
+        local F = fixture()
+        F.OnDrop = function()
+            local Part
+            F.DropModel, F.Pickup, Part = F:MakeDrop()
+            local Owners = { root = F.DropModel, pickup = F.Pickup, handle = Part }
+            Owners[Location]:SetAttribute("ID", "someone-else")
+            F.Tool.Parent = nil
+        end
+        assert(F:Begin())
+        F:Advance(3)
+        assert(F.LockCalls == 0 and F.PickupCalls == 0, "An explicit " .. Location .. " ID mismatch authorized use")
+        F:AssertReported("ID mismatch on " .. Location)
+        F:AssertIdle()
+    end)
+end
+
+for _, Location in ipairs({ "Handle", "inner Folder", "outer wrapper" }) do
+    check("a unique deeply nested Tool completes recovery with its prompt on " .. Location, function()
+        local F = fixture()
+        F.OnDrop = function()
+            F.DropModel = F:Node("Folder", "ReplicatedDrop")
+            local Contents = F:Node("Folder", "Contents", F.DropModel)
+            local Item = F:Node("Tool", F.Tool.Name, Contents)
+            Item:SetAttribute("ID", F.Tool:GetAttribute("ID"))
+            local Part = F:Node("Part", "Handle", Item)
+            Part.Position = vector(4)
+            local Parents = { Handle = Part, ["inner Folder"] = Contents, ["outer wrapper"] = F.DropModel }
+            F.Pickup = F:Node("ProximityPrompt", "ModulePrompt", Parents[Location])
+            F.Tool.Parent = nil
+            F.DropModel.Parent = F.Drops
+        end
+        assert(F:Begin())
+        F:Settle()
+        assert(F.LockCalls == 1 and F.PickupCalls == 0 and not F.Pickup.Enabled,
+            "A unique nested item or its direct ancestor prompt was rejected")
+        F.LockHost:SetAttribute("Locked", false)
+        F:Settle()
+        assert(F.PickupCalls == 1 and F.Events[#F.Events].Prompt == F.Pickup and F.Tool.Parent == F.Backpack)
+        F:AssertIdle()
+        F:Advance(10)
+        assert(F.LockCalls == 1 and F.PickupCalls == 1, "Nested-wrapper recovery restarted the sequence")
+    end)
+end
+
+for _, Invalid in ipairs({ "same-name Folder", "partial Tool name" }) do
+    check("a wrapper cannot match " .. Invalid, function()
+        local F = fixture()
+        F.OnDrop = function()
+            F.DropModel = F:Node("Folder", "ReplicatedDrop", F.Drops)
+            local Class = Invalid == "same-name Folder" and "Folder" or "Tool"
+            local Name = F.Tool.Name .. (Invalid == "partial Tool name" and "Clone" or "")
+            local Item = F:Node(Class, Name, F.DropModel)
+            Item:SetAttribute("ID", F.Tool:GetAttribute("ID"))
+            local Part = F:Node("Part", "Handle", Item)
+            Part.Position = vector(4)
+            F.Pickup = F:Node("ProximityPrompt", "ModulePrompt", Part)
+            F.Tool.Parent = nil
+        end
+        assert(F:Begin())
+        F:Advance(3)
+        assert(F.LockCalls == 0 and F.PickupCalls == 0, "An invalid nested name authorized lock use")
+        F:AssertReported(Invalid)
+        F:AssertIdle()
+    end)
+end
+
+for _, ID in ipairs({ false, "requested-item" }) do
+    check("sibling same-name Tools within one new wrapper remain ambiguous, ID=" .. tostring(ID), function()
+        local F = fixture()
+        local OtherPickup
+        F.OnDrop = function()
+            F.DropModel, F.Pickup = F:MakeDrop({ Class = "Tool", Wrapper = "Folder", ID = ID })
+            local Other = F:Node("Tool", F.Tool.Name, F.DropModel)
+            if ID ~= false then Other:SetAttribute("ID", ID) end
+            local Part = F:Node("Part", "Handle", Other)
+            Part.Position = vector(4)
+            OtherPickup = F:Node("ProximityPrompt", "ModulePrompt", Part)
+            F.Tool.Parent = nil
+        end
+        assert(F:Begin())
+        F:Advance(0.5)
+        assert(F.Controller:IsBusy() and F.LockStarts == 0 and F.Pickup.Enabled and OtherPickup.Enabled,
+            "A wrapper with multiple plausible named items authorized lock use")
+        F:Advance(2.5)
+        assert(F.LockStarts == 0 and F.PickupCalls == 0 and F.DropModel.Parent == F.Drops)
+        F:AssertReported("ambiguous sibling items")
+        F:AssertIdle()
+    end)
+end
+
+check("a named item without a prompt cannot borrow a different-name sibling Tool's pickup", function()
+    local F = fixture()
+    local OtherPickup
+    F.OnDrop = function()
+        F.DropModel = F:MakeDrop({ Class = "Tool", Wrapper = "Folder", NoPrompt = true })
+        local Other = F:Node("Tool", "SkeletonKey", F.DropModel)
+        local Part = F:Node("Part", "Handle", Other)
+        Part.Position = vector(4)
+        OtherPickup = F:Node("ProximityPrompt", "ModulePrompt", Part)
+        F.Tool.Parent = nil
+    end
+    assert(F:Begin())
+    F:Advance(0.5)
+    assert(F.Controller:IsBusy() and F.LockStarts == 0 and OtherPickup.Enabled,
+        "A different-name sibling's descendant prompt confirmed the requested item")
+    F:Advance(2.5)
+    assert(F.LockStarts == 0 and F.PickupCalls == 0 and OtherPickup.Enabled and F.DropModel.Parent == F.Drops)
+    F:AssertDropReason("waiting for the pickup prompt")
     F:AssertIdle()
 end)
 
@@ -506,6 +839,143 @@ check("a dropped model removed before deferred dispatch cannot authorize lock us
     F:AssertIdle()
 end)
 
+check("the original Tool can be reparented directly into Drops and recovered as the same instance", function()
+    local F = fixture()
+    local Part = F:Node("Part", "Handle", F.Tool)
+    Part.Position = vector(4)
+    local Pickup = F:Node("ProximityPrompt", "ModulePrompt", Part)
+    F.OnDrop = function()
+        F.DropModel, F.Pickup = F.Tool, Pickup
+        F.Tool.Parent = F.Drops
+    end
+    assert(F:Begin())
+    F:Settle()
+    assert(F.Tool.Parent == F.Drops and F.LockCalls == 1 and F.PickupCalls == 0,
+        "Direct Tool reparenting never confirmed a usable drop")
+    F.LockHost:SetAttribute("Locked", false)
+    F:Settle()
+    assert(F.Returned == F.Tool and F.Tool.Parent == F.Backpack and F.PickupCalls == 1,
+        "Recovery failed to preserve the directly dropped Tool instance")
+    F:Advance(10)
+    assert(F.LockCalls == 1 and F.PickupCalls == 1)
+    F:AssertIdle()
+end)
+
+check("a new missing-ID recovery Tool before deferred lock dispatch prevents consumption", function()
+    local F = fixture()
+    assert(F:Begin())
+    F.Returned = F:Node("Tool", F.Tool.Name, F.Backpack)
+    assert(F.Returned:GetAttribute("ID") == nil and F.DropModel.Parent == F.Drops)
+    F:Settle()
+    assert(F.LockStarts == 0 and F.Consumed == 0, "Deferred lock consumed a returned missing-ID Tool")
+    F:Advance(10)
+    F:AssertIdle()
+end)
+
+for _, Competitor in ipairs({ "second missing-ID candidate", "exact-ID competitor" }) do
+    check(Competitor .. " before deferred dispatch prevents use of the selected drop", function()
+        local F = fixture()
+        F.OnDrop = function()
+            F.DropModel, F.Pickup = F:MakeDrop({ ID = false })
+            F.Tool.Parent = nil
+        end
+        assert(F:Begin())
+        assert(F.LockStarts == 0 and not F.Pickup.Enabled,
+            "Initial missing-ID drop was not selected before the deferred race")
+        local ID = Competitor == "exact-ID competitor" and F.Tool:GetAttribute("ID") or false
+        local Other, OtherPickup = F:MakeDrop({ ID = ID })
+        F:Settle()
+        assert(F.LockStarts == 0 and F.Consumed == 0,
+            "Deferred worker used a stale selection after " .. Competitor .. " appeared")
+        F:Advance(7)
+        assert(F.LockStarts == 0 and Other.Parent == F.Drops and OtherPickup.Enabled)
+        for _, Event in ipairs(F.Events) do
+            assert(Event.Kind ~= "pickup" or Event.Prompt ~= OtherPickup, "Recovery picked an unconfirmed competitor")
+        end
+        F:AssertIdle()
+    end)
+end
+
+check("replacing a wrapper's inner item before deferred dispatch cannot authorize lock use", function()
+    local F = fixture()
+    local Item
+    F.RecoverOnPickup = false
+    F.OnDrop = function()
+        local Part
+        F.DropModel, F.Pickup, Part, Item = F:MakeDrop({ Class = "Tool", Wrapper = "Folder", NoPrompt = true })
+        F.Pickup = F:Node("ProximityPrompt", "ModulePrompt", F.DropModel)
+        F.Tool.Parent = nil
+    end
+    assert(F:Begin())
+    local Wrapper, Pickup = F.DropModel, F.Pickup
+    assert(F.LockStarts == 0 and not Pickup.Enabled, "The original inner item was never selected before replacement")
+    Item:Destroy()
+    local Replacement = F:Node("Tool", F.Tool.Name, Wrapper)
+    Replacement:SetAttribute("ID", F.Tool:GetAttribute("ID"))
+    local Part = F:Node("Part", "Handle", Replacement)
+    Part.Position = vector(4)
+    assert(Wrapper.Parent == F.Drops and Pickup.Parent == Wrapper and Replacement ~= Item,
+        "Replacement changed the wrapper or its direct pickup prompt")
+    F:Settle()
+    assert(F.LockStarts == 0 and F.Consumed == 0, "The stable wrapper and prompt concealed a replaced inner item")
+    F:Advance(3.1)
+    assert(F.LockStarts == 0 and Wrapper.Parent == F.Drops and Pickup.Parent == Wrapper)
+    F:AssertIdle()
+end)
+
+for _, Invalid in ipairs({ "removed pickup", "renamed pickup", "removed Handle", "distant drop", "changed ID" }) do
+    check("a " .. Invalid .. " before deferred dispatch cannot authorize lock use", function()
+        local F = fixture()
+        assert(F:Begin())
+        if Invalid == "removed pickup" then F.Pickup:Destroy()
+        elseif Invalid == "renamed pickup" then F.Pickup.Name = "PendingPrompt"
+        elseif Invalid == "removed Handle" then
+            local Part = F.DropModel.PrimaryPart
+            F.DropModel.PrimaryPart = nil
+            Part:Destroy()
+        elseif Invalid == "distant drop" then F.DropModel.PrimaryPart.Position = vector(30.01)
+        else F.DropModel:SetAttribute("ID", "someone-else") end
+        F:Settle()
+        assert(F.LockStarts == 0 and F.Consumed == 0, "Deferred worker used a " .. Invalid)
+        F:Advance(7)
+        assert(F.LockStarts == 0)
+        F:AssertIdle()
+    end)
+end
+
+for _, Case in ipairs({
+    { Label = "no new drop", Reason = "no new drop replicated" },
+    { Label = "original still owned", Owned = true, Drop = {},
+        Reason = "item is still in inventory; drop was not accepted" },
+    { Label = "missing physical part", Drop = { NoPart = true, NoPrompt = true },
+        Reason = "waiting for a physical part" },
+    { Label = "missing ModulePrompt", Drop = { NoPrompt = true }, Reason = "waiting for the pickup prompt" },
+    { Label = "explicit ID mismatch", Drop = { ID = "someone-else" },
+        Reason = "drop ID conflicts with the requested item" },
+    { Label = "ambiguous new drops", Drop = { ID = false }, Ambiguous = true,
+        Reason = "multiple matching new drops" },
+    { Label = "disabled pickup", Drop = { Enabled = false }, Reason = "pickup prompt is disabled" },
+}) do
+    check("drop timeout reports " .. Case.Label .. " at the three-second bound", function()
+        local F = fixture()
+        F.OnDrop = function()
+            if Case.Drop then F.DropModel, F.Pickup = F:MakeDrop(Case.Drop) end
+            if Case.Ambiguous then F:MakeDrop(Case.Drop) end
+            if not Case.Owned then F.Tool.Parent = nil end
+        end
+        assert(F:Begin())
+        F:Advance(2.75)
+        assert(F.Controller:IsBusy() and F.LockStarts == 0 and #F.Notifications == 0,
+            "Drop confirmation ended before its three-second deadline")
+        F:Advance(0.25)
+        assert(F.LockStarts == 0 and F.PickupCalls == 0)
+        F:AssertDropReason(Case.Reason)
+        F:AssertIdle()
+        F:Advance(20)
+        assert(F.LockStarts == 0 and F.PickupCalls == 0, "Timed-out confirmation restarted later")
+    end)
+end
+
 for _, Confirmation in ipairs({ "Locked", "Opened", "destroyed prompt" }) do
     check("pickup waits for server confirmation: " .. Confirmation, function()
         local F = fixture()
@@ -553,6 +1023,24 @@ check("delayed inventory recovery keeps the sequence busy without repeating eith
     assert(F.Returned ~= F.Tool and F.Returned.Parent == F.Backpack)
     F:AssertIdle()
 end)
+
+for _, Clone in ipairs({ false, true }) do
+    check("recovery accepts a missing-ID " .. (Clone and "new same-name Tool" or "original Tool instance"), function()
+        local F = fixture()
+        local Existing = F:Node("Tool", F.Tool.Name, F.Backpack)
+        F.OnLock = function() F.LockHost:SetAttribute("Locked", false) end
+        F.OnPickup = function() F:Recover(Clone, false) end
+        assert(F:Begin())
+        F:Settle()
+        assert(F.Returned ~= Existing and (F.Returned ~= F.Tool) == Clone)
+        assert(F.Returned.Parent == F.Backpack and F.Returned:GetAttribute("ID") == nil,
+            "Recovery fixture did not return a missing-ID Tool")
+        assert(F.LockCalls == 1 and F.PickupCalls == 1)
+        F:AssertIdle()
+        F:Advance(10)
+        assert(F.LockCalls == 1 and F.PickupCalls == 1, "Recovered item caused another dispatch")
+    end)
+end
 
 check("missing pickup prompt times out and late replication cannot restart the sequence", function()
     local F = fixture()

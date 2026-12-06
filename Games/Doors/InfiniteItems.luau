@@ -8,11 +8,109 @@ return function(Context)
 
     local function position(Object)
         if Object:IsA("BasePart") then return Object.Position end
-        if Object:IsA("Model") then
-            local Part = Object.PrimaryPart or Object:FindFirstChildWhichIsA("BasePart", true)
-            return Part and Part.Position
+        -- Use replicated physical geometry; an empty Model/Tool pivot alone
+        -- does not confirm the dropped item's location.
+        local Part = Object:IsA("Model") and Object.PrimaryPart or nil
+        if not Part then
+            local Handle = Object:FindFirstChild("Handle")
+            Part = Handle and Handle:IsA("BasePart") and Handle or Object:FindFirstChildWhichIsA("BasePart", true)
         end
-        return nil
+        return Part and Part.Position
+    end
+
+    local function sameID(Left, Right)
+        return Left ~= nil and Right ~= nil and tostring(Left) == tostring(Right)
+    end
+
+    local function namedItem(State, Object)
+        local function matches(Item)
+            return Item.Name == State.Name and (Item:IsA("Tool") or Item:IsA("Model") or Item:IsA("BasePart"))
+        end
+        if matches(Object) then return Object end
+        local Match
+        for _, Item in ipairs(Object:GetDescendants()) do
+            if matches(Item) then
+                if not Match or Match:IsDescendantOf(Item) then
+                    Match = Item
+                elseif not Item:IsDescendantOf(Match) then
+                    return nil, "multiple items in drop container"
+                end
+            end
+        end
+        return Match, "item name did not match"
+    end
+
+    local function dropDetails(State, Object, AllowDisabled)
+        if Object.Parent ~= State.Drops or State.Existing[Object] then return nil, "drop left its folder" end
+        local Item, Reason = namedItem(State, Object)
+        if not Item then return nil, Reason end
+        local Position = position(Item)
+        if not Position then return nil, "waiting for a physical part" end
+        if (Position - State.Root.Position).Magnitude > 30 then return nil, "drop is out of reach" end
+        local Prompt = Item:FindFirstChild("ModulePrompt", true)
+        if not Prompt and Item ~= Object then
+            local Ancestor = Item.Parent
+            while Ancestor and not Prompt do
+                -- A wrapper can own a direct prompt. An unrelated sibling item's
+                -- descendant prompt must never be borrowed for this item.
+                Prompt = Ancestor:FindFirstChild("ModulePrompt")
+                if Ancestor == Object then break end
+                Ancestor = Ancestor.Parent
+            end
+        end
+        if not Prompt or not Prompt:IsA("ProximityPrompt") then return nil, "waiting for the pickup prompt" end
+
+        -- The world representation need not copy the inventory Tool's ID onto
+        -- its outer Model/Folder. Read the named item and pickup/handle chain.
+        local ExactID, ConflictingID = false, false
+        local Checked = {}
+        local function inspectID(Node)
+            if not Node or Checked[Node] then return end
+            Checked[Node] = true
+            local ID = Node:GetAttribute("ID")
+            if State.ID ~= nil and ID ~= nil then
+                if sameID(State.ID, ID) then ExactID = true else ConflictingID = true end
+            end
+        end
+        inspectID(Item)
+        local Node = Prompt
+        while Node and Node ~= State.Drops do
+            inspectID(Node)
+            if Node == Object then break end
+            Node = Node.Parent
+        end
+        local Handle = Item:FindFirstChild("Handle") or Item:FindFirstChildWhichIsA("BasePart", true)
+        inspectID(Handle)
+        inspectID(Object)
+        local SameInstance = Item == State.Tool or State.Tool:IsDescendantOf(Item)
+        if not SameInstance and ConflictingID then
+            return nil, "drop ID conflicts with the requested item"
+        end
+        if not AllowDisabled and not Prompt.Enabled then return nil, "pickup prompt is disabled" end
+        return { Item = Item, Prompt = Prompt, Rank = SameInstance and 3 or (ExactID and 2 or 1) }
+    end
+
+    local function stillOwned(State)
+        local Backpack = Context.Player:FindFirstChildOfClass("Backpack")
+        return State.Tool:IsDescendantOf(State.Character) or (Backpack and State.Tool:IsDescendantOf(Backpack))
+    end
+
+    local function matchingDrop(State)
+        local Candidate, Details, Count, Rank = nil, nil, 0, 0
+        local Reasons, Observed = {}, 0
+        for Object in pairs(State.Candidates) do
+            Observed += 1
+            -- The controller disables its selected pickup until the lock resolves.
+            local Match, Reason = dropDetails(State, Object, Object == State.Drop)
+            if Match and Match.Rank > Rank then
+                Candidate, Details, Count, Rank = Object, Match, 1, Match.Rank
+            elseif Match and Match.Rank == Rank then
+                Count += 1
+            elseif Reason then
+                Reasons[Reason] = true
+            end
+        end
+        return Candidate, Details, Count, Reasons, Observed
     end
 
     local function current(State)
@@ -27,9 +125,10 @@ return function(Context)
         local Backpack = Context.Player:FindFirstChildOfClass("Backpack")
         for _, Container in ipairs({ State.Character, Backpack }) do
             for _, Tool in ipairs(Container:GetChildren()) do
-                if Tool:IsA("Tool") and Tool.Name == State.Tool.Name
+                if Tool:IsA("Tool") and Tool.Name == State.Name
                     and not State.Inventory[Tool]
-                    and (State.ID == nil or Tool:GetAttribute("ID") == State.ID) then
+                    and (Tool == State.Tool or State.ID == nil or Tool:GetAttribute("ID") == nil
+                        or sameID(Tool:GetAttribute("ID"), State.ID)) then
                     return true
                 end
             end
@@ -95,7 +194,16 @@ return function(Context)
                     finish(State, "Infinite Items: item returned before lock dispatch; interaction cancelled.")
                     return
                 end
-                if not State.Drop or State.Drop.Parent ~= State.Drops
+                local Candidate, Details, Count = matchingDrop(State)
+                if stillOwned(State) then
+                    finish(State, "Infinite Items: item returned before lock dispatch; interaction cancelled.")
+                    return
+                end
+                if Details and (Count ~= 1 or Candidate ~= State.Drop) then
+                    finish(State, "Infinite Items: matching drops changed before lock dispatch; interaction cancelled.")
+                    return
+                end
+                if not Details or Details.Item ~= State.DropItem or Details.Prompt ~= State.Pickup
                     or not State.Prompt:IsDescendantOf(Context.Workspace) then
                     State.Worker = nil
                     restoreWorkerPrompt(State)
@@ -178,7 +286,7 @@ return function(Context)
         end
         local State = {
             Character = Character, Root = Root, Tool = Tool, Prompt = Prompt, Drops = Drops,
-            ID = Tool:GetAttribute("ID"), Enabled = Prompt.Enabled, RestoreEnabled = true,
+            Name = Tool.Name, ID = Tool:GetAttribute("ID"), Enabled = Prompt.Enabled, RestoreEnabled = true,
             Phase = "dropping", Deadline = Clock() + 3, Inventory = {}, Existing = {}, Candidates = {}, Locks = {},
         }
         -- Only the requested tool may count as returned; existing identical tools do not.
@@ -202,7 +310,9 @@ return function(Context)
             Prompt.Enabled = false
             -- Subscribe BEFORE requesting the drop. A fast server must not beat the listener.
             State.Connection = Drops.ChildAdded:Connect(function(Object)
-                if Object.Name == Tool.Name and not State.Existing[Object] then
+                -- Name, ID, Handle and ModulePrompt can replicate after the root.
+                -- Keep new roots even when their first visible name is a wrapper.
+                if not State.Existing[Object] then
                     State.Candidates[Object] = true
                     self:Step()
                 end
@@ -226,25 +336,13 @@ return function(Context)
         Stepping = true
         local Ok, Err = pcall(function()
             if State.Phase == "dropping" then
-                local Candidate, Pickup, Count = nil, nil, 0
-                for Object in pairs(State.Candidates) do
-                    if Object.Parent == State.Drops and Object.Name == State.Tool.Name
-                        and (State.ID == nil or Object:GetAttribute("ID") == State.ID) then
-                        local Position = position(Object)
-                        local Found = Object:FindFirstChild("ModulePrompt", true)
-                        if Position and (Position - State.Root.Position).Magnitude <= 30
-                            and Found and Found:IsA("ProximityPrompt") and Found.Enabled then
-                            Candidate, Pickup, Count = Object, Found, Count + 1
-                        end
-                    end
-                end
+                local Candidate, Details, Count, Reasons, Observed = matchingDrop(State)
                 -- ChildAdded can precede the model's parts, pickup prompt and tool removal.
                 -- Revisit candidates on Heartbeat instead of assuming a fixed replication delay.
-                local Backpack = Context.Player:FindFirstChildOfClass("Backpack")
-                local StillOwned = State.Tool:IsDescendantOf(State.Character)
-                    or (Backpack and State.Tool:IsDescendantOf(Backpack))
+                local StillOwned = stillOwned(State)
                 if Count == 1 and not StillOwned then
-                    State.Drop, State.Pickup = Candidate, Pickup
+                    local Pickup = Details.Prompt
+                    State.Drop, State.DropItem, State.Pickup = Candidate, Details.Item, Pickup
                     State.PickupEnabled = Pickup.Enabled
                     Pickup.Enabled = false
                     if State.Cancelling or not State.Prompt:IsDescendantOf(Context.Workspace) then
@@ -262,7 +360,20 @@ return function(Context)
                         end
                     end)
                 elseif Clock() >= State.Deadline then
-                    finish(State, "Infinite Items: matching drop was not confirmed; lock interaction cancelled.")
+                    local Reason
+                    if StillOwned then
+                        Reason = "item is still in inventory; drop was not accepted"
+                    elseif Count > 1 then
+                        Reason = "multiple matching new drops"
+                    elseif Observed == 0 then
+                        Reason = "no new drop replicated"
+                    else
+                        local List = {}
+                        for Text in pairs(Reasons) do table.insert(List, Text) end
+                        table.sort(List)
+                        Reason = table.concat(List, "; ")
+                    end
+                    finish(State, "Infinite Items: drop not confirmed (" .. Reason .. "); lock interaction cancelled.")
                     return
                 end
             end
