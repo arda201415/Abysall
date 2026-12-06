@@ -2,7 +2,8 @@
 -- source: Games/Doors/Main.luau
 
 -- Offline only: execute the production controller and Main's actual prompt gates.
--- Virtual time also runs yielding native calls, deferred workers and cancellation.
+-- Native acceptance, Triggered, server validation and native completion are separate
+-- events. These fixtures exercise the protocol; they do not prove live compatibility.
 local Base, Passed, Failed = getfenv(), 0, 0
 local function check(Name, Callback)
     local Ok, Err = pcall(Callback)
@@ -20,7 +21,6 @@ local function section(Text, First, Last)
     local Finish = assert(Text:find(Last, Start + #First, true), "Missing source end: " .. Last)
     return Text:sub(Start, Finish - 1)
 end
-
 local function callback(Text, First)
     return section(Text, First, "\nend)") .. "\nend)"
 end
@@ -33,6 +33,7 @@ local ItemNames = assert(loadstring(section(Main, "local ItemNames = {", "\n}") 
 local Holds = section(Main, "Functions.IsInfiniteItemPrompt = function(Prompt)", "\nlocal function GetHiddenContainer")
 local Dispatch = section(Main, "Functions.RawFirePrompt = Functions.FirePrompt", "\nlocal AutoInteractBlacklist")
 local Gate = section(Main, "Functions.TryInfinitePrompt = function(", "\n-- Install the gate before this download")
+local Initialization = section(Main, "Functions.InfiniteItems = Abysall.RunModule", "\nConnections.InfiniteItemsHandler =")
 local Trigger = section(Main, "local AutoInteractBlacklist =", "\nGlobals.LastAutoInteractFire")
 local Manual = callback(Main, "Connections.PromptAnimationFixer1 =")
 local Triggered = callback(Main, "Connections.InfiniteItemsHandler =")
@@ -116,7 +117,11 @@ local function signal(Scheduler)
     end
     function Signal:Fire(...)
         for _, Connection in ipairs(table.clone(self.Listeners)) do
-            if Connection.Connected then Scheduler:Spawn(Connection.Fn, ...) end
+            if Connection.Connected then
+                if self.Inline then Connection.Fn(...)
+                elseif self.Deferred then Scheduler.Task.defer(Connection.Fn, ...)
+                else Scheduler:Spawn(Connection.Fn, ...) end
+            end
         end
     end
     function Signal:Count()
@@ -130,17 +135,16 @@ end
 local function vector(X)
     return setmetatable({ X = X }, { __sub = function(A, B) return { Magnitude = math.abs(A.X - B.X) } end })
 end
-
 local Superclasses = {
     Tool = "BackpackItem", BackpackItem = "Model", Model = "PVInstance",
     Part = "BasePart", BasePart = "PVInstance", PVInstance = "Instance",
 }
-
 local function instance(Scheduler, Class, Name, Parent)
     local Properties = { ClassName = Class, Name = Name, Enabled = true, HoldDuration = 0.8,
         MaxActivationDistance = 20, RequiresLineOfSight = true, Position = vector(0), HoldsEnded = 0 }
     local Children, Attributes, Methods = {}, {}, {}
     Properties.ChildAdded = signal(Scheduler)
+    if Class == "ProximityPrompt" then Properties.Triggered = signal(Scheduler) end
     function Methods:IsA(Kind)
         local CurrentClass = Class
         while CurrentClass do
@@ -184,6 +188,7 @@ local function instance(Scheduler, Class, Name, Parent)
     function Methods:InputHoldEnd()
         self.HoldsEnded += 1
         self.Holding = false
+        if self.OnHoldEnd then self.OnHoldEnd(self) end
     end
     function Methods:Destroy()
         self.Parent = nil
@@ -213,9 +218,11 @@ local function instance(Scheduler, Class, Name, Parent)
 end
 
 local function fixture()
-    local F = { Scheduler = scheduler(), Events = {}, Notifications = {}, Diagnostics = {}, Consumed = 0,
+    local F = { Scheduler = scheduler(), Events = {}, Notifications = {}, Consumed = 0,
         LockStarts = 0, LockCalls = 0, PickupStarts = 0, PickupCalls = 0, OtherCalls = 0,
-        DropCalls = 0, Current = true, RecoverOnPickup = true, AnimationCalls = 0 }
+        DropCalls = 0, Current = true, RecoverOnPickup = true, AnimationCalls = 0,
+        LockReturns = 0, LockRejects = 0, TriggerEmits = 0, ServerChecks = 0, ServerAcks = 0,
+        ServerDelay = 0.2, ServerAck = true, EmitTriggered = true, ProtocolErrors = {} }
     local S = F.Scheduler
     local function node(Class, Name, Parent) return instance(S, Class, Name, Parent) end
     F.World = node("Workspace", "Workspace")
@@ -237,7 +244,38 @@ local function fixture()
     S.Heartbeat = F.Heartbeat
     function F:Node(Class, Name, Parent) return node(Class, Name, Parent) end
     function F:Record(Kind, Prompt)
-        table.insert(self.Events, { Kind = Kind, Prompt = Prompt, At = S.Now })
+        local Event = { Kind = Kind, Prompt = Prompt, At = S.Now, Parent = self.Tool.Parent }
+        table.insert(self.Events, Event)
+        return Event
+    end
+    function F:Require(Condition, Message)
+        if not Condition then table.insert(self.ProtocolErrors, Message) end
+        assert(Condition, Message)
+    end
+    function F:OwnsOriginal()
+        return self.Tool:IsDescendantOf(self.Character) or self.Tool:IsDescendantOf(self.Backpack)
+    end
+    function F:Consume()
+        if not self:OwnsOriginal() then return end
+        self.Consumed += 1
+        self.Tool.Parent = nil
+        self:Record("consume", self.Lock)
+    end
+    function F:Confirm(Kind)
+        self.ServerAcks += 1
+        self:Record("ack", self.Lock)
+        -- The game owns the resolved prompt state; cleanup must not re-enable it.
+        self.Lock.Enabled = false
+        if Kind == "Opened" then self.LockHost:SetAttribute("Opened", true)
+        elseif Kind == "destroyed prompt" then self.Lock:Destroy()
+        else self.LockHost:SetAttribute("Locked", false) end
+    end
+    function F:EmitTrigger(Player, Prompt)
+        local Target = Prompt or self.Lock
+        self.TriggerEmits += 1
+        self:Record("trigger", Target)
+        Target.Triggered:Fire(Player)
+        self.Triggered:Fire(Target, Player)
     end
     function F:MakeDrop(Settings)
         local Config = Settings or {}
@@ -268,6 +306,7 @@ local function fixture()
         return Drop, Pickup, Part, Item
     end
     function F:Recover(NewTool, ID)
+        assert(self.Consumed == 0, "The fixture cannot fabricate an item after authoritative consumption")
         local Returned = NewTool and node("Tool", self.Tool.Name) or self.Tool
         local ReturnedID = ID
         if ReturnedID == nil then ReturnedID = self.Tool:GetAttribute("ID") end
@@ -282,23 +321,45 @@ local function fixture()
         if F.RawHoldDuration ~= nil then Prompt.HoldDuration = F.RawHoldDuration end
         if Prompt == F.Lock then
             F.LockStarts += 1
+            F:Record("native-start", Prompt)
+            if F.Controller.Active then
+                F:Require(F.Controller.Active.UseRequested == true, "UseRequested must precede the native call")
+                local UseConnection = F.Controller.Active.UseConnection
+                F:Require(UseConnection and UseConnection.Connected,
+                    "Per-prompt Triggered listener must precede native use")
+            end
+            if F.OnLockStart then F.OnLockStart(F) end
             if F.LockDelay then S.Task.wait(F.LockDelay) end
             if F.LockThrows then error("native lock failed") end
+            -- Native unlock rejects an absent original Tool. Rejection emits no
+            -- Triggered event and schedules no server acknowledgement.
+            if F.Tool.Parent ~= F.Character or F.Player.Character ~= F.Character then
+                F.LockRejects += 1
+                F.LockReturns += 1
+                return false
+            end
             F.LockCalls += 1
             F:Record("lock", Prompt)
-            -- This one-use inventory fixture deliberately consumes on a late replay.
-            for _, Tool in ipairs({ F.Tool, F.Returned }) do
-                if Tool and (Tool.Parent == F.Character or Tool.Parent == F.Backpack) then
-                    F.Consumed += 1
-                    Tool.Parent = nil
-                    break
+            if F.ConsumeBeforeTrigger then F:Consume() end
+            if F.ServerAck then
+                local function Validate()
+                    F.ServerChecks += 1
+                    -- Early drop cancels consumption; premature pickup permits it.
+                    F:Consume()
+                    F:Confirm(F.Confirmation)
                 end
+                if F.ServerDelay == 0 then Validate() else S:After(F.ServerDelay, Validate) end
             end
+            if F.EmitTriggered then F:EmitTrigger(F.TriggerPlayer or F.Player) end
             if F.OnLock then F.OnLock(F) end
-            F.Triggered:Fire(Prompt)
+            if F.AfterTriggerDelay then S.Task.wait(F.AfterTriggerDelay) end
+            if F.LockThrowsAfter then error("native lock failed after Triggered") end
+            F.LockReturns += 1
+            F:Record("native-return", Prompt)
             return F.LockResult
         elseif Prompt.Name == "ModulePrompt" then
             F.PickupStarts += 1
+            F:Record("pickup-start", Prompt)
             if F.PickupDelay then S.Task.wait(F.PickupDelay) end
             if F.PickupThrows then error("native pickup failed") end
             F.PickupCalls += 1
@@ -315,9 +376,9 @@ local function fixture()
         assert(Tool == F.Tool, "Drop requested for the wrong item")
         F.DropCalls += 1
         F:Record("drop", F.Lock)
-        assert(F.Lock.HoldsEnded > 0 and not F.Lock.Holding, "Drop preceded native hold cancellation")
-        assert(not F.Lock.Enabled, "Native prompt remained enabled during drop")
-        assert(F.Drops.ChildAdded:Count() == 1, "Drop listener was installed after FireServer")
+        F:Require(F.Tool.Parent == F.Character, "Drop was requested after the original Tool left Character")
+        F:Require(F.TriggerEmits > 0, "Drop preceded the native Triggered event")
+        F:Require(F.Drops.ChildAdded:Count() == 1, "Drop listener was installed after FireServer")
         if F.OnDrop then F.OnDrop(F) else
             F.Tool.Parent = nil
             F.DropModel, F.Pickup = F:MakeDrop()
@@ -332,7 +393,6 @@ local function fixture()
         IsCurrent = function() return F.Current end,
         GetDropRemote = function() return F.Remote end,
         Notify = function(Message) table.insert(F.Notifications, Message) end,
-        Diagnostic = function(...) table.insert(F.Diagnostics, table.pack(...)) end,
     })
     F.Functions = { InfiniteItems = F.Controller, FirePrompt = F.Raw }
     F.Functions.HasItem = function(Name, Equipped)
@@ -361,6 +421,7 @@ local function fixture()
     setfenv(assert(loadstring(Text, "Doors/prompt-gates")), Env)()
     function F:Begin() return self.Controller:Begin(self.Tool, self.Lock) end
     function F:Settle() for _ = 1, 3 do S:Advance(0) end end
+    function F:Start() assert(self:Begin()); self:Settle() end
     function F:Advance(Delta) S:Advance(Delta); self:Settle() end
     function F:SetToggle(Name, Value)
         self.Toggles[Name].Value = Value
@@ -372,11 +433,58 @@ local function fixture()
         assert(not self.Controller:IsBusy(), "Controller kept its busy state")
         assert(self.Controller.Replaying == nil, "Replay guard leaked after the sequence")
         assert(self.Drops.ChildAdded:Count() == 0, "Drop listener leaked")
-        assert(self.Lock.Enabled, "Lock prompt enabled state was not restored")
-        assert(self.Consumed == 0, "One-use item was consumed by an inventory replay")
+        assert(self.Lock.Triggered:Count() == 0, "Native-use listener leaked")
+        local Resolved = self.LockHost:GetAttribute("Locked") == false or self.LockHost:GetAttribute("Opened") == true
+            or not self.Lock:IsDescendantOf(self.World)
+        if not Resolved then assert(self.Lock.Enabled, "Unresolved lock prompt enabled state was not restored") end
+        assert(#self.ProtocolErrors == 0, table.concat(self.ProtocolErrors, "; "))
+    end
+    function F:AssertResult(TriggeredUse, Unlock, Retained, Preserved)
+        local Result = assert(self.Controller.LastResult, "Controller did not expose its observed outcome")
+        assert(Result.Item == "Lockpick", "Result lost the original item name")
+        assert(Result.UseTriggered == TriggeredUse, "Result misreported native Triggered")
+        assert(Result.UnlockObserved == Unlock, "Result misreported observed server unlock")
+        assert(Result.ItemRecovered == Retained, "Result misreported inventory restoration")
+        assert(Result.PreservationObserved == Preserved, "Result misreported complete item preservation")
+        return Result
+    end
+    function F:AssertPreserved()
+        assert(self.Consumed == 0, "One-use item was consumed")
+        local Tool = self.Returned or self.Tool
+        assert(Tool.Parent == self.Character or Tool.Parent == self.Backpack, "Requested item was not restored")
+    end
+    function F:AssertSingleDispatch()
+        assert(self.LockStarts <= 1 and self.DropCalls <= 1 and self.PickupStarts <= 1,
+            "A native use, drop or pickup was retried")
+        local SawPickup = false
+        for _, Event in ipairs(self.Events) do
+            if Event.Kind == "pickup-start" then SawPickup = true end
+            assert(not (SawPickup and Event.Kind == "native-start"), "Native unlock was replayed after pickup")
+        end
+    end
+    function F:AssertSuccess()
+        self:AssertIdle()
+        self:AssertPreserved()
+        self:AssertSingleDispatch()
+        assert(self.ServerAcks > 0 and (self.LockHost:GetAttribute("Locked") == false
+            or self.LockHost:GetAttribute("Opened") == true or not self.Lock:IsDescendantOf(self.World)),
+            "Success requires observed server unlock")
+        assert(self.LockStarts == 1 and self.LockCalls == 1 and self.LockReturns == 1,
+            "Success requires exactly one completed native unlock")
+        assert(self.DropCalls == 1 and self.PickupStarts == 1 and self.PickupCalls == 1,
+            "Success requires exactly one drop and pickup")
+        assert(#self.Notifications == 0, "Warning was incorrectly counted as success")
+        local Result = self:AssertResult(true, true, true, true)
+        assert(Result.Message == nil and not self.Lock.Enabled, "Resolved lock or successful result was restored incorrectly")
+    end
+    function F:AssertWarning(Fragment)
+        for _, Message in ipairs(self.Notifications) do
+            if Message:lower():find(Fragment:lower(), 1, true) then return end
+        end
+        error("Missing warning containing " .. Fragment .. ": " .. table.concat(self.Notifications, " | "))
     end
     function F:AssertReported(Reason)
-        assert(#self.Notifications > 0 or #self.Diagnostics > 0, "No timeout report for " .. Reason)
+        assert(#self.Notifications > 0, "No failure report for " .. Reason)
     end
     function F:AssertDropReason(Reason)
         for _, Message in ipairs(self.Notifications) do
@@ -389,14 +497,154 @@ local function fixture()
     return F
 end
 
-check("one-use fixture detects a lock dispatched after inventory recovery", function()
+-- Matching tests acknowledge explicitly so replication delays cannot be mistaken
+-- for server acceptance or trigger a fixture consumption unrelated to matching.
+local function pendingFixture()
     local F = fixture()
-    F.Raw(F.Lock)
-    assert(F.Consumed == 1 and F.Tool.Parent == nil)
+    F.ServerAck = false
+    return F
+end
+local function complete(F, Kind)
+    F:Confirm(Kind)
+    F:Settle()
+    F:AssertSuccess()
+    F:Advance(10)
+    F:AssertSingleDispatch()
+end
+
+local function mainFixture()
+    local F = fixture()
+    -- Replace the idle controller with one initialized through Main's complete
+    -- production context. Only native calls, downloads and time remain offline.
+    F.Controller:Destroy(true)
+    assert(F.Heartbeat:Count() == 0)
+    local S, Env = F.Scheduler, F.Environment
+    local Runtime = setmetatable({ task = S.Task,
+        os = setmetatable({ clock = function() return S.Now end }, { __index = Base.os }),
+    }, { __index = Base })
+    local NativeFactory = setfenv(assert(loadstring(Module, "Doors/InfiniteItems/Main-context")), Runtime)()
+    local Downloads, Loads = 0, 0
+    F.Session = {
+        FetchModules = function(Modules)
+            assert(type(Modules.InfiniteItems) == "string")
+            Downloads += 1
+            return { InfiniteItems = Module }
+        end,
+        RunModule = function(Text, Name)
+            assert(Text == Module and Name == "Doors/InfiniteItems")
+            Loads += 1
+            return function(Context)
+                F.MainContext = Context
+                return NativeFactory(Context)
+            end
+        end,
+    }
+    F.GameGlobals = { Abysall = F.Session }
+    Env.Abysall = F.Session
+    Env.getgenv = function() return F.GameGlobals end
+    Env.Services.Workspace, Env.Services.RunService = F.World, { Heartbeat = F.Heartbeat }
+    Env.RemotesFolder = { FindFirstChild = function(_, Name)
+        assert(Name == "DropItem")
+        return F.Remote
+    end }
+    F.Compatible = true
+    F.Functions.CheckCompatability = function(Functions)
+        assert(Functions[1] == "fireproximityprompt")
+        return F.Compatible
+    end
+    local Refresh = F.Functions.RefreshInfinitePromptHolds
+    F.RefreshCalls = 0
+    F.Functions.RefreshInfinitePromptHolds = function()
+        F.RefreshCalls += 1
+        Refresh()
+    end
+    setfenv(assert(loadstring(Initialization, "Doors/controller-initialization")), Env)()
+    F.Controller = F.Functions.InfiniteItems
+    assert(Downloads == 1 and Loads == 1 and F.MainContext and F.Heartbeat:Count() == 1)
+    return F
+end
+
+check("native model rejects unlock when the original Tool is absent", function()
+    local F = fixture()
+    F.Tool.Parent = nil
+    assert(F.Raw(F.Lock) == false)
+    F:Advance(1)
+    assert(F.LockRejects == 1 and F.LockCalls == 0 and F.TriggerEmits == 0 and F.ServerAcks == 0)
+    assert(F.LockHost:GetAttribute("Locked") == true and F.DropCalls == 0)
 end)
 
-check("manual native hold is cancelled before a delayed drop", function()
+check("native model rejects a same-name replacement in Character", function()
     local F = fixture()
+    F.Tool.Parent = F.Backpack
+    F:Node("Tool", F.Tool.Name, F.Character):SetAttribute("ID", F.Tool:GetAttribute("ID"))
+    assert(F.Raw(F.Lock) == false)
+    F:Advance(1)
+    assert(F.TriggerEmits == 0 and F.ServerAcks == 0 and F.Consumed == 0)
+end)
+
+check("native model consumes an owned Tool only at delayed server validation", function()
+    local F = fixture()
+    F.Raw(F.Lock)
+    assert(F.LockCalls == 1 and F.TriggerEmits == 1 and F.Consumed == 0 and F.ServerAcks == 0)
+    F:Advance(0.19)
+    assert(F.Consumed == 0 and F.LockHost:GetAttribute("Locked") == true)
+    F:Advance(0.01)
+    assert(F.Consumed == 1 and F.Tool.Parent == nil and F.ServerAcks == 1)
+end)
+
+for _, Delay in ipairs({ 0.01, 0.2, 1.2 }) do
+    check("equipped use, immediate drop and server-confirmed preservation at delay " .. Delay, function()
+        local F = fixture()
+        F.ServerDelay = Delay
+        F:Start()
+        assert(F.LockCalls == 1 and F.DropCalls == 1 and F.PickupCalls == 0 and F.Consumed == 0)
+        local Times = {}
+        for _, Event in ipairs(F.Events) do
+            Times[Event.Kind] = Event.At
+            if Event.Kind == "native-start" then assert(Event.Parent == F.Character) end
+        end
+        assert(Times.lock == 0 and Times.trigger == 0 and Times.drop == Times.trigger,
+            "Drop was delayed after Triggered, including the obsolete 0.35-second delay")
+        F:Advance(Delay / 2)
+        assert(F.PickupCalls == 0 and F.LockHost:GetAttribute("Locked") == true)
+        F:Advance(Delay / 2)
+        F:AssertSuccess()
+        F:Advance(20)
+        F:AssertSingleDispatch()
+        assert(F.Scheduler:Pending() == 0)
+    end)
+end
+
+check("lifecycle captures original identity and exposes starting, dropping, confirming and recovering", function()
+    local F = pendingFixture()
+    F.OnDrop = function()
+        assert(F.Controller.Active.Phase == "dropping")
+        F.Scheduler:After(0.4, function()
+            F.Tool.Parent = nil
+            F.DropModel, F.Pickup = F:MakeDrop()
+        end)
+    end
+    F.RecoverOnPickup = false
+    assert(F:Begin())
+    local State = F.Controller.Active
+    assert(State.Phase == "starting" and State.Name == "Lockpick" and State.ID == "requested-item")
+    assert(not State.UseRequested and not State.UseCompleted and F.DropCalls == 0)
+    assert(State.UseConnection and F.Lock.Triggered:Count() == 1)
+    F:Settle()
+    assert(State.Phase == "dropping" and State.UseRequested and State.UseCompleted)
+    F:Advance(0.4)
+    assert(State.Phase == "confirming" and F.PickupCalls == 0)
+    F:Confirm()
+    F:Settle()
+    assert(State.Phase == "recovering" and F.PickupCalls == 1)
+    F:Recover()
+    F:Settle()
+    F:AssertSuccess()
+end)
+
+check("manual hold is cancelled before native use and a delayed replicated drop", function()
+    local F = fixture()
+    F.ServerDelay = 1
     F.Lock.Holding = true
     F.Scheduler:After(0.15, function() if F.Lock.Holding then F.Raw(F.Lock) end end)
     F.OnDrop = function()
@@ -406,145 +654,436 @@ check("manual native hold is cancelled before a delayed drop", function()
         end)
     end
     F.HoldBegan:Fire(F.Lock)
-    F:Advance(0.4)
-    assert(F.DropCalls == 1 and F.LockCalls == 0 and F.Consumed == 0)
-    F:Advance(0.4)
-    assert(F.LockCalls == 1 and F.PickupCalls == 0)
-    F.LockHost:SetAttribute("Locked", false)
     F:Settle()
-    F:AssertIdle()
+    assert(not F.Lock.Holding and F.Lock.HoldsEnded > 0 and F.LockCalls == 1 and F.DropCalls == 1)
+    F:Advance(0.8)
+    assert(F.PickupCalls == 0 and F.Consumed == 0)
+    F:Advance(0.2)
+    F:AssertSuccess()
 end)
 
-check("delayed parts, ModulePrompt and original tool departure all gate use", function()
+for _, Missing in ipairs({ "nil return", "true return" }) do
+    check("native without Triggered times out without drop: " .. Missing, function()
+        local F = pendingFixture()
+        F.EmitTriggered = false
+        if Missing == "true return" then F.LockResult = true
+        end
+        F:Start()
+        assert(F.LockStarts == 1 and F.LockReturns == 1 and F.DropCalls == 0 and F.Controller:IsBusy())
+        F:Advance(2.9)
+        assert(F.DropCalls == 0 and F.PickupCalls == 0)
+        F:Advance(0.2)
+        F:AssertIdle()
+        F:AssertPreserved()
+        F:AssertReported("missing native Triggered")
+        F:AssertResult(false, false, true, false)
+        F:EmitTrigger(F.Player)
+        F:Advance(20)
+        assert(F.DropCalls == 0 and F.LockStarts == 1 and F.PickupCalls == 0)
+    end)
+end
+
+check("false native return without Triggered reports input failure without drop", function()
+    local F = pendingFixture()
+    F.EmitTriggered, F.LockResult = false, false
+    F:Start()
+    F:AssertIdle()
+    F:AssertPreserved()
+    F:AssertWarning("input failed")
+    F:AssertResult(false, false, true, false)
+    F:Advance(100)
+    assert(F.DropCalls == 0 and F.PickupStarts == 0 and F.LockStarts == 1)
+end)
+
+for _, Who in ipairs({ "other player", "nil player" }) do
+    check("per-prompt Triggered ignores " .. Who .. " before accepting local player", function()
+        local F = pendingFixture()
+        F.EmitTriggered = false
+        F:Start()
+        local Player = Who == "other player" and F:Node("Player", "OtherPlayer") or nil
+        F:EmitTrigger(Player)
+        F:Settle()
+        assert(F.DropCalls == 0 and F:OwnsOriginal(), "Non-local Triggered initiated a drop")
+        F:EmitTrigger(F.Player)
+        F:Settle()
+        assert(F.DropCalls == 1 and F.Tool.Parent == nil)
+        F:EmitTrigger(F.Player)
+        F:Settle()
+        assert(F.DropCalls == 1, "Repeated Triggered dispatched another drop")
+        complete(F)
+    end)
+end
+
+check("a different prompt and the global service event cannot authorize a drop", function()
+    local F = pendingFixture()
+    F.EmitTriggered = false
+    local Other = F:Node("ProximityPrompt", "UnlockPrompt", F.LockHost)
+    F:Start()
+    F:EmitTrigger(F.Player, Other)
+    F.Triggered:Fire(F.Lock, F.Player)
+    F:Settle()
+    assert(F.DropCalls == 0)
+    F:EmitTrigger(F.Player)
+    F:Settle()
+    complete(F)
+end)
+
+for _, Changed in ipairs({ "unequipped", "replacement Tool", "removed prompt" }) do
+    check("deferred native use revalidates the original equipped item: " .. Changed, function()
+        local F = pendingFixture()
+        assert(F:Begin())
+        if Changed == "unequipped" or Changed == "replacement Tool" then
+            F.Tool.Parent = F.Backpack
+            if Changed == "replacement Tool" then
+                F:Node("Tool", "Lockpick", F.Character):SetAttribute("ID", "requested-item")
+            end
+        else F.Lock:Destroy() end
+        F:Settle()
+        F:Advance(10)
+        assert(F.LockStarts == 0 and F.DropCalls == 0 and F.PickupCalls == 0,
+            "Deferred native worker entered with changed original identity or prompt")
+        F:AssertIdle()
+    end)
+end
+
+for _, Confirmation in ipairs({ "Locked", "Opened", "destroyed prompt" }) do
+    check("pickup requires observed server confirmation: " .. Confirmation, function()
+        local F = pendingFixture()
+        F:Start()
+        assert(F.LockCalls == 1 and F.PickupCalls == 0 and not F.Pickup.Enabled)
+        F:Advance(0.5)
+        assert(F.PickupCalls == 0, "Elapsed time was treated as server confirmation")
+        complete(F, Confirmation)
+    end)
+end
+
+for _, Result in ipairs({ "nil", "true", "false" }) do
+    check("accepted Triggered with " .. Result .. " return but no server ack is recovery with warning", function()
+        local F = pendingFixture()
+        if Result == "true" then F.LockResult = true elseif Result == "false" then F.LockResult = false end
+        F:Start()
+        if Result ~= "false" then
+            F:Advance(2.9)
+            assert(F.PickupCalls == 0 and F.Controller:IsBusy())
+            F:Advance(0.2)
+            F:AssertWarning("unlock was not observed")
+        else
+            F:AssertWarning("input failed")
+        end
+        F:AssertIdle()
+        F:AssertPreserved()
+        F:AssertResult(true, false, true, false)
+        assert(F.LockHost:GetAttribute("Locked") == true and F.ServerAcks == 0 and F.PickupCalls == 1)
+        assert(not pcall(function() F:AssertSuccess() end), "Retention warning was marked as success")
+        F:Advance(20)
+        F:AssertSingleDispatch()
+    end)
+end
+
+check("server confirmation waits for a yielding native call to return before pickup", function()
     local F = fixture()
-    F.OnDrop = function() F.DropModel = F:MakeDrop({ NoPart = true, NoPrompt = true }) end
+    F.AfterTriggerDelay = 0.8
+    F:Start()
+    F:Advance(0.2)
+    assert(F.ServerAcks == 1 and F.LockReturns == 0 and F.PickupCalls == 0 and F.Controller:IsBusy())
+    F:Advance(0.6)
+    F:AssertSuccess()
+end)
+
+for _, Stage in ipairs({ "before Triggered", "after Triggered" }) do
+    check("native hang " .. Stage .. " is cancelled before recovery and cannot complete later", function()
+        local F = fixture()
+        if Stage == "before Triggered" then F.LockDelay, F.ServerAck = 60, false
+        else F.AfterTriggerDelay = 60 end
+        F.OnPickup = function()
+            assert(F.Scheduler.CancelCount > 0, "Pickup ran before cancellation of the suspended use worker")
+            F:Recover()
+        end
+        F:Start()
+        F:Advance(0.3)
+        assert(F.PickupCalls == 0 and F.LockReturns == 0)
+        F:Advance(2.8)
+        F:AssertIdle()
+        F:AssertPreserved()
+        F:AssertReported("blocked native use")
+        assert(F.Scheduler.CancelCount > 0)
+        if Stage == "before Triggered" then
+            assert(F.DropCalls == 0 and F.PickupCalls == 0)
+            F:AssertResult(false, false, true, false)
+        else
+            assert(F.DropCalls == 1 and F.PickupCalls == 1 and F.ServerAcks == 1)
+            assert(F:AssertResult(true, true, true, false).Message ~= nil,
+                "Observed unlock hid an incomplete native worker")
+        end
+        F:Advance(100)
+        assert(F.LockReturns == 0 and F.Scheduler:Pending() == 0)
+        F:AssertSingleDispatch()
+    end)
+end
+
+for _, Mode in ipairs({ "explicit immediate consumption", "zero-delay authoritative validation" }) do
+    check("preservation failure is reported for " .. Mode .. " before Triggered", function()
+        local F = fixture()
+        if Mode == "explicit immediate consumption" then F.ConsumeBeforeTrigger = true
+        else F.ServerDelay = 0 end
+        F:Start()
+        F:Advance(7)
+        assert(F.Consumed == 1 and F.Tool.Parent == nil and F.DropCalls == 0 and F.PickupCalls == 0,
+            "Controller dropped, recreated or replayed an authoritatively consumed Tool")
+        F:AssertIdle()
+        F:AssertWarning("preserv")
+        F:AssertResult(true, Mode == "zero-delay authoritative validation", false, false)
+        assert(not pcall(function() F:AssertSuccess() end), "Consumed item was marked as preserved")
+        F:Advance(100)
+        F:AssertSingleDispatch()
+    end)
+end
+
+check("server consumption without any Triggered event cannot be marked as preserved", function()
+    local F = fixture()
+    F.EmitTriggered = false
+    F:Start()
+    F:Advance(0.2)
+    assert(F.Consumed == 1 and F.ServerAcks == 1 and F.DropCalls == 0 and F.PickupStarts == 0)
+    F:AssertIdle()
+    F:AssertWarning("preserv")
+    F:AssertResult(false, true, false, false)
+    F:Advance(100)
+    F:AssertSingleDispatch()
+end)
+
+check("a Triggered event before the native request cannot initiate the drop", function()
+    local F = pendingFixture()
     assert(F:Begin())
+    F:EmitTrigger(F.Player)
+    assert(F.DropCalls == 0 and not F.Controller.Active.UseRequested)
+    F:Settle()
+    assert(F.LockStarts == 1 and F.DropCalls == 1)
+    complete(F)
+end)
+
+check("a long native hold has time to trigger before the starting deadline", function()
+    local F = fixture()
+    F:SetToggle("InstantPrompts", false)
+    F.Lock:SetAttribute("HoldDuration_Old", 4)
+    F.Functions.RefreshInfinitePromptHolds()
+    F.LockDelay = 4
+    F:Start()
+    F:Advance(3.1)
+    assert(F.Controller:IsBusy() and F.LockStarts == 1 and F.DropCalls == 0)
+    F:Advance(0.9)
+    assert(F.LockCalls == 1 and F.DropCalls == 1 and F.PickupCalls == 0)
+    F:Advance(0.2)
+    F:AssertSuccess()
+end)
+
+for _, Timing in ipairs({ "before Triggered", "after Triggered before match" }) do
+    check("destroyed unlock prompt " .. Timing .. " waits for the yielding use worker", function()
+        local F = pendingFixture()
+        F.AfterTriggerDelay = 0.8
+        F.OnLock = function() F.Lock:Destroy() end
+        if Timing == "before Triggered" then
+            F.OnLockStart = function() F.Lock:Destroy() end
+        else
+            F.OnDrop = function()
+                F.Scheduler:After(0.3, function()
+                    F.Tool.Parent = nil
+                    F.DropModel, F.Pickup = F:MakeDrop()
+                end)
+            end
+        end
+        F:Start()
+        F:Advance(0.3)
+        assert(F.LockReturns == 0 and F.PickupStarts == 0 and F.Controller:IsBusy(),
+            "Prompt disappearance allowed pickup before native completion")
+        F:Advance(0.5)
+        assert(F.LockReturns == 1 and F.PickupStarts == 1 and F.Consumed == 0)
+        F:AssertIdle()
+        F:AssertPreserved()
+        F:AssertResult(true, true, true, true)
+        F:Advance(100)
+        F:AssertSingleDispatch()
+    end)
+end
+
+for _, Clone in ipairs({ false, true }) do
+    for _, Remaining in ipairs({ 3, 2 }) do
+        check("numeric durability " .. Remaining .. " on returned " .. (Clone and "clone" or "original"), function()
+            local F = fixture()
+            F.Tool:SetAttribute("Durability", 3)
+            F.OnPickup = function()
+                F:Recover(Clone):SetAttribute("Durability", Remaining)
+            end
+            F:Start()
+            F:Advance(0.2)
+            F:AssertIdle()
+            F:AssertPreserved()
+            if Remaining == 3 then
+                F:AssertSuccess()
+            else
+                F:AssertWarning("durability changed")
+                assert(F:AssertResult(true, true, true, false).Message ~= nil)
+                assert(not pcall(function() F:AssertSuccess() end), "Durability loss was marked as preservation")
+            end
+            F:Advance(100)
+            F:AssertSingleDispatch()
+        end)
+    end
+end
+
+check("cancelling a native hold cannot turn a release Triggered event into a late drop", function()
+    local F = pendingFixture()
+    F.LockDelay = 60
+    F:Start()
+    F.Lock.OnHoldEnd = function() F:EmitTrigger(F.Player) end
+    F.Controller:Cancel(true)
+    F:Settle()
+    F:AssertIdle()
+    F:AssertPreserved()
+    assert(F.TriggerEmits > 0 and F.DropCalls == 0 and F.PickupStarts == 0)
+    F:Advance(100)
+    assert(F.LockCalls == 0 and F.Scheduler:Pending() == 0)
+end)
+
+for _, Failure in ipairs({ "before Triggered", "after Triggered", "drop remote", "drop remote after replication", "pickup" }) do
+    check("throwing " .. Failure .. " reports failure with no retry", function()
+        local F = pendingFixture()
+        if Failure == "before Triggered" then F.LockThrows = true
+        elseif Failure == "after Triggered" then F.LockThrowsAfter = true
+        elseif Failure == "drop remote" then F.OnDrop = function() error("drop failed") end
+        elseif Failure == "drop remote after replication" then
+            F.OnDrop = function()
+                F.Tool.Parent = nil
+                F.DropModel, F.Pickup = F:MakeDrop()
+                error("remote failed after acceptance")
+            end
+        else F.PickupThrows = true end
+        F:Start()
+        if Failure == "pickup" then F:Confirm(); F:Settle() end
+        F:Advance(7)
+        F:AssertIdle()
+        F:AssertReported(Failure)
+        F:AssertSingleDispatch()
+        if Failure == "before Triggered" then assert(F.DropCalls == 0 and F.PickupStarts == 0)
+        elseif Failure == "drop remote" then assert(F.DropCalls == 1 and F.PickupStarts == 0)
+        else assert(F.DropCalls == 1 and F.PickupStarts == 1) end
+        if Failure ~= "pickup" then F:AssertPreserved() end
+        F:Advance(100)
+        F:AssertSingleDispatch()
+    end)
+end
+
+check("synchronous ChildAdded excludes old drops and immediately matches the new root", function()
+    local F = pendingFixture()
+    local Existing, ExistingPickup = F:MakeDrop()
+    F:Start()
+    assert(F.Controller.Active.Drop == F.DropModel and F.LockCalls == 1 and F.PickupCalls == 0)
+    assert(F.Events[4].Kind == "drop" and F.Events[4].At == 0)
+    complete(F)
+    assert(F.Events[#F.Events].Prompt ~= ExistingPickup and Existing.Parent == F.Drops)
+end)
+
+check("parts, pickup prompt and original departure independently gate drop confirmation", function()
+    local F = pendingFixture()
+    F.OnDrop = function() F.DropModel = F:MakeDrop({ NoPart = true, NoPrompt = true }) end
+    F:Start()
     F:Advance(0.6)
     local Part = F:Node("Part", "Handle", F.DropModel)
     Part.Position = vector(4)
     F:Advance(0.6)
-    assert(F.LockCalls == 0, "A part without a pickup prompt confirmed the drop")
+    assert(F.Controller.Active.Drop == nil and F.PickupCalls == 0)
     F.Pickup = F:Node("ProximityPrompt", "ModulePrompt", Part)
     F:Advance(0.6)
-    assert(F.LockCalls == 0, "Lock fired while original tool was still equipped")
+    assert(F.Controller.Active.Drop == nil and F.LockCalls == 1, "Original still owned but drop was confirmed")
     F.Tool.Parent = nil
     F:Settle()
-    assert(F.LockCalls == 1 and math.abs(F.Events[#F.Events].At - 1.8) < 1e-9,
-        "Use did not follow confirmed replication immediately")
-    F.LockHost:SetAttribute("Locked", false)
-    F:Settle()
-    F:AssertIdle()
-end)
-
-check("synchronous ChildAdded chooses a new drop and has no fixed 0.35 delay", function()
-    local F = fixture()
-    local Existing, ExistingPickup = F:MakeDrop()
-    assert(F:Begin())
-    F:Settle()
-    assert(F.LockCalls == 1 and F.Events[2].At == 0)
-    F.LockHost:SetAttribute("Locked", false)
-    F:Settle()
-    assert(F.PickupCalls == 1 and F.Events[3].Prompt ~= ExistingPickup and Existing.Parent == F.Drops)
-    F:AssertIdle()
+    assert(F.Controller.Active.Drop == F.DropModel and F.PickupCalls == 0)
+    complete(F)
 end)
 
 for _, Shape in ipairs({
     { Label = "Tool with inherited PrimaryPart", Class = "Tool" },
     { Label = "Tool with Handle and no PrimaryPart", Class = "Tool", NoPrimary = true },
-    { Label = "Tool with another BasePart and no PrimaryPart", Class = "Tool", NoPrimary = true, PartName = "Grip" },
+    { Label = "Tool with another BasePart", Class = "Tool", NoPrimary = true, PartName = "Grip" },
     { Label = "BasePart", Class = "Part" },
     { Label = "Model without PrimaryPart", Class = "Model", NoPrimary = true },
-    { Label = "Folder wrapping a named Tool", Class = "Tool", Wrapper = "Folder" },
-    { Label = "Model wrapping a named Tool", Class = "Tool", Wrapper = "Model" },
-    { Label = "Folder wrapping a named Model", Class = "Model", Wrapper = "Folder" },
-    { Label = "Folder wrapping a named BasePart", Class = "Part", Wrapper = "Folder" },
+    { Label = "Folder wrapping a Tool", Class = "Tool", Wrapper = "Folder" },
+    { Label = "Model wrapping a Tool", Class = "Tool", Wrapper = "Model" },
+    { Label = "Folder wrapping a Model", Class = "Model", Wrapper = "Folder" },
+    { Label = "Folder wrapping a BasePart", Class = "Part", Wrapper = "Folder" },
 }) do
-    check("matching drop supports " .. Shape.Label, function()
-        local F = fixture()
+    check("matching and recovery support " .. Shape.Label, function()
+        local F = pendingFixture()
         local Item
         F.OnDrop = function()
             F.Tool.Parent = nil
             local Part
             F.DropModel, F.Pickup, Part, Item = F:MakeDrop(Shape)
         end
-        assert(F:Begin())
+        F:Start()
         if Shape.Class == "Tool" then
-            assert(Item:IsA("Tool") and Item:IsA("BackpackItem") and Item:IsA("Model") and Item:IsA("PVInstance"),
-                "Tool fixture lost its verified Model inheritance")
-            assert((Item.PrimaryPart == nil) == (Shape.NoPrimary == true), "Tool PrimaryPart fixture was incorrect")
+            assert(Item:IsA("Tool") and Item:IsA("BackpackItem") and Item:IsA("Model") and Item:IsA("PVInstance"))
+            assert((Item.PrimaryPart == nil) == (Shape.NoPrimary == true), "Incorrect Tool inheritance fixture")
         end
-        F:Settle()
-        assert(F.LockCalls == 1 and F.PickupCalls == 0, "Usable " .. Shape.Label .. " did not confirm the drop")
-        F.LockHost:SetAttribute("Locked", false)
-        F:Settle()
-        assert(F.PickupCalls == 1 and F.Events[#F.Events].Prompt == F.Pickup)
-        F:AssertIdle()
+        assert(F.Controller.Active.Drop == F.DropModel and F.PickupCalls == 0 and not F.Pickup.Enabled)
+        complete(F)
+        assert(F.Events[#F.Events].Prompt == F.Pickup)
     end)
 end
 
-check("a new drop renamed after ChildAdded is reconsidered on Heartbeat", function()
-    local F = fixture()
+check("new drop renamed after ChildAdded is reconsidered on Heartbeat", function()
+    local F = pendingFixture()
     F.OnDrop = function()
         F.Tool.Parent = nil
         F.DropModel, F.Pickup = F:MakeDrop({ Name = "PendingReplication" })
     end
-    assert(F:Begin())
+    F:Start()
     F:Advance(0.4)
-    assert(F.LockCalls == 0 and F.Controller:IsBusy())
+    assert(F.Controller.Active.Drop == nil)
     F.DropModel.Name = F.Tool.Name
     F:Settle()
-    assert(F.LockCalls == 1, "The initial name permanently excluded a new drop")
-    F.LockHost:SetAttribute("Locked", false)
-    F:Settle()
-    F:AssertIdle()
+    assert(F.Controller.Active.Drop == F.DropModel)
+    complete(F)
 end)
 
-check("a new wrapper is reconsidered when its named Tool and Handle ID replicate later", function()
-    local F = fixture()
-    local Part
-    F.OnDrop = function()
-        F.DropModel = F:Node("Folder", "PendingDrop", F.Drops)
-    end
-    assert(F:Begin())
+check("new wrapper gains its named Tool, prompt and Handle ID after ChildAdded", function()
+    local F = pendingFixture()
+    F.OnDrop = function() F.DropModel = F:Node("Folder", "PendingDrop", F.Drops) end
+    F:Start()
     F:Advance(0.4)
     local Item = F:Node("Tool", F.Tool.Name, F.DropModel)
-    Part = F:Node("Part", "Handle", Item)
+    local Part = F:Node("Part", "Handle", Item)
     Part.Position = vector(4)
     F.Pickup = F:Node("ProximityPrompt", "ModulePrompt", Part)
     F:Advance(0.4)
-    assert(F.LockCalls == 0, "A replicated wrapper bypassed original inventory ownership")
+    assert(F.Controller.Active.Drop == nil, "Wrapper bypassed original ownership")
     Part:SetAttribute("ID", F.Tool:GetAttribute("ID"))
     F.Tool.Parent = nil
     F:Settle()
-    assert(F.LockCalls == 1, "Delayed nested Tool or Handle ID was never reconsidered")
-    F.LockHost:SetAttribute("Locked", false)
-    F:Settle()
-    F:AssertIdle()
+    assert(F.Controller.Active.Drop == F.DropModel)
+    complete(F)
 end)
 
-check("a conflicting Handle ID can replicate into an exact ID before the drop deadline", function()
-    local F = fixture()
+check("conflicting Handle ID may replicate into an exact ID before the deadline", function()
+    local F = pendingFixture()
     local Part
     F.OnDrop = function()
         F.DropModel, F.Pickup, Part = F:MakeDrop({ ID = false })
         Part:SetAttribute("ID", "pending-item")
+        F.Tool.Parent = nil
     end
-    assert(F:Begin())
+    F:Start()
     F:Advance(0.4)
-    F.Tool.Parent = nil
-    F:Settle()
-    assert(F.LockCalls == 0, "The explicit pending Handle ID was treated as an absent ID")
+    assert(F.Controller.Active.Drop == nil)
     Part:SetAttribute("ID", F.Tool:GetAttribute("ID"))
     F:Settle()
-    assert(F.LockCalls == 1, "A corrected Handle ID was never reconsidered on Heartbeat")
-    F.LockHost:SetAttribute("Locked", false)
-    F:Settle()
-    F:AssertIdle()
+    assert(F.Controller.Active.Drop == F.DropModel)
+    complete(F)
 end)
 
 for _, Location in ipairs({ "root", "named Tool", "pickup", "handle" }) do
-    check("exact ID on " .. Location .. " outranks a missing-ID drop and normalizes numeric IDs", function()
-        local F = fixture()
+    check("normalized exact ID on " .. Location .. " outranks a missing-ID drop", function()
+        local F = pendingFixture()
         F.Tool:SetAttribute("ID", 742)
         local Other
         F.OnDrop = function()
@@ -557,87 +1096,73 @@ for _, Location in ipairs({ "root", "named Tool", "pickup", "handle" }) do
             Other = F:MakeDrop({ ID = false })
             F.Tool.Parent = nil
         end
-        assert(F:Begin())
-        F:Settle()
-        assert(F.LockCalls == 1, "A normalized exact ID was not preferred over a missing ID")
-        F.LockHost:SetAttribute("Locked", false)
-        F:Settle()
-        assert(F.Events[#F.Events].Prompt == F.Pickup and Other.Parent == F.Drops,
-            "Pickup selected the missing-ID candidate instead of the exact match")
-        F:AssertIdle()
+        F:Start()
+        assert(F.Controller.Active.Drop == F.DropModel)
+        complete(F)
+        assert(F.Events[#F.Events].Prompt == F.Pickup and Other.Parent == F.Drops)
     end)
 end
 
-check("numeric dropped IDs also match an original string ID", function()
-    local F = fixture()
+check("numeric dropped ID matches the original string ID", function()
+    local F = pendingFixture()
     F.Tool:SetAttribute("ID", "742")
     F.OnDrop = function()
         F.DropModel, F.Pickup = F:MakeDrop({ ID = 742 })
         F.Tool.Parent = nil
     end
-    assert(F:Begin())
-    F:Settle()
-    assert(F.LockCalls == 1, "Numeric drop ID did not match its string representation")
-    F.LockHost:SetAttribute("Locked", false)
-    F:Settle()
-    F:AssertIdle()
+    F:Start()
+    assert(F.Controller.Active.Drop == F.DropModel)
+    complete(F)
 end)
 
-check("a unique new missing-ID drop waits until the original leaves Character and Backpack", function()
-    local F = fixture()
+check("unique missing-ID drop waits for original departure from Character and Backpack", function()
+    local F = pendingFixture()
     F.OnDrop = function() F.DropModel, F.Pickup = F:MakeDrop({ ID = false }) end
-    assert(F:Begin())
+    F:Start()
     F:Advance(0.4)
-    assert(F.LockCalls == 0, "Missing-ID drop authorized use while the original remained equipped")
+    assert(F.Controller.Active.Drop == nil)
     F.Tool.Parent = F.Backpack
     F:Advance(0.4)
-    assert(F.LockCalls == 0, "Missing-ID drop authorized use while the original remained in Backpack")
+    assert(F.Controller.Active.Drop == nil, "Backpack ownership falsely confirmed a missing-ID drop")
     F.Tool.Parent = nil
     F:Settle()
-    assert(F.LockCalls == 1, "Unique nearby missing-ID drop was rejected after original inventory departure")
-    F.LockHost:SetAttribute("Locked", false)
-    F:Settle()
-    assert(F.PickupCalls == 1)
-    F:AssertIdle()
-end)
-
-check("multiple new missing-ID drops remain ambiguous until only one remains", function()
-    local F = fixture()
-    local Other
-    F.OnDrop = function()
-        F.DropModel, F.Pickup = F:MakeDrop({ ID = false })
-        Other = F:MakeDrop({ ID = false })
-        F.Tool.Parent = nil
-    end
-    assert(F:Begin())
-    F:Advance(0.4)
-    assert(F.LockCalls == 0 and F.Controller:IsBusy(), "Ambiguous missing-ID drops authorized use")
-    Other:Destroy()
-    F:Settle()
-    assert(F.LockCalls == 1, "The remaining unique missing-ID drop was not reconsidered")
-    F.LockHost:SetAttribute("Locked", false)
-    F:Settle()
-    F:AssertIdle()
+    assert(F.Controller.Active.Drop == F.DropModel)
+    complete(F)
 end)
 
 for _, ID in ipairs({ false, "requested-item" }) do
-    check("an old same-name drop cannot authorize use, ID=" .. tostring(ID), function()
-        local F = fixture()
+    check("matching new roots remain ambiguous until one remains, ID=" .. tostring(ID), function()
+        local F = pendingFixture()
+        local Other
+        F.OnDrop = function()
+            F.DropModel, F.Pickup = F:MakeDrop({ ID = ID })
+            Other = F:MakeDrop({ ID = ID })
+            F.Tool.Parent = nil
+        end
+        F:Start()
+        F:Advance(0.4)
+        assert(F.Controller.Active.Drop == nil and F.PickupCalls == 0)
+        Other:Destroy()
+        F:Settle()
+        assert(F.Controller.Active.Drop == F.DropModel)
+        complete(F)
+    end)
+    check("old same-name root never confirms the new drop, ID=" .. tostring(ID), function()
+        local F = pendingFixture()
         local Existing, ExistingPickup = F:MakeDrop({ ID = ID })
         F.OnDrop = function() F.Tool.Parent = nil end
-        assert(F:Begin())
+        F:Start()
         F:Advance(2.75)
-        assert(F.Controller:IsBusy() and F.LockCalls == 0)
+        assert(F.Controller:IsBusy() and F.PickupCalls == 0)
         F:Advance(0.25)
-        assert(F.LockCalls == 0 and F.PickupCalls == 0 and Existing.Parent == F.Drops and ExistingPickup.Enabled,
-            "An old drop was accepted without a new replicated drop")
-        F:AssertReported("no new drop")
+        assert(F.LockStarts == 1 and F.PickupCalls == 0 and Existing.Parent == F.Drops and ExistingPickup.Enabled)
+        F:AssertDropReason("no new drop replicated")
         F:AssertIdle()
     end)
 end
 
-check("wrong name, wrong ID, distant and disabled drops never dispatch a lock", function()
-    local F = fixture()
+check("wrong name, conflicting ID, distant and disabled new drops cannot be recovered", function()
+    local F = pendingFixture()
     F.OnDrop = function()
         F:MakeDrop({ Name = "SkeletonKey" })
         F:MakeDrop({ ID = "someone-else" })
@@ -645,15 +1170,16 @@ check("wrong name, wrong ID, distant and disabled drops never dispatch a lock", 
         F:MakeDrop({ Enabled = false })
         F.Tool.Parent = nil
     end
-    F:Begin()
+    F:Start()
     F:Advance(3.1)
-    assert(F.LockCalls == 0 and F.PickupCalls == 0 and #F.Notifications > 0)
+    assert(F.LockCalls == 1 and F.PickupCalls == 0)
+    F:AssertReported("invalid matching candidates")
     F:AssertIdle()
 end)
 
 for _, Location in ipairs({ "root", "pickup", "handle" }) do
-    check("an explicit different ID on " .. Location .. " rejects an otherwise matching drop", function()
-        local F = fixture()
+    check("explicit conflicting ID on " .. Location .. " rejects an otherwise matching drop", function()
+        local F = pendingFixture()
         F.OnDrop = function()
             local Part
             F.DropModel, F.Pickup, Part = F:MakeDrop()
@@ -661,17 +1187,17 @@ for _, Location in ipairs({ "root", "pickup", "handle" }) do
             Owners[Location]:SetAttribute("ID", "someone-else")
             F.Tool.Parent = nil
         end
-        assert(F:Begin())
+        F:Start()
         F:Advance(3)
-        assert(F.LockCalls == 0 and F.PickupCalls == 0, "An explicit " .. Location .. " ID mismatch authorized use")
-        F:AssertReported("ID mismatch on " .. Location)
+        assert(F.PickupCalls == 0)
+        F:AssertDropReason("drop ID conflicts with the requested item")
         F:AssertIdle()
     end)
 end
 
 for _, Location in ipairs({ "Handle", "inner Folder", "outer wrapper" }) do
-    check("a unique deeply nested Tool completes recovery with its prompt on " .. Location, function()
-        local F = fixture()
+    check("deeply nested Tool recovers with its pickup on " .. Location, function()
+        local F = pendingFixture()
         F.OnDrop = function()
             F.DropModel = F:Node("Folder", "ReplicatedDrop")
             local Contents = F:Node("Folder", "Contents", F.DropModel)
@@ -684,22 +1210,15 @@ for _, Location in ipairs({ "Handle", "inner Folder", "outer wrapper" }) do
             F.Tool.Parent = nil
             F.DropModel.Parent = F.Drops
         end
-        assert(F:Begin())
-        F:Settle()
-        assert(F.LockCalls == 1 and F.PickupCalls == 0 and not F.Pickup.Enabled,
-            "A unique nested item or its direct ancestor prompt was rejected")
-        F.LockHost:SetAttribute("Locked", false)
-        F:Settle()
-        assert(F.PickupCalls == 1 and F.Events[#F.Events].Prompt == F.Pickup and F.Tool.Parent == F.Backpack)
-        F:AssertIdle()
-        F:Advance(10)
-        assert(F.LockCalls == 1 and F.PickupCalls == 1, "Nested-wrapper recovery restarted the sequence")
+        F:Start()
+        assert(F.Controller.Active.Drop == F.DropModel and not F.Pickup.Enabled)
+        complete(F)
     end)
 end
 
 for _, Invalid in ipairs({ "same-name Folder", "partial Tool name" }) do
     check("a wrapper cannot match " .. Invalid, function()
-        local F = fixture()
+        local F = pendingFixture()
         F.OnDrop = function()
             F.DropModel = F:Node("Folder", "ReplicatedDrop", F.Drops)
             local Class = Invalid == "same-name Folder" and "Folder" or "Tool"
@@ -711,17 +1230,17 @@ for _, Invalid in ipairs({ "same-name Folder", "partial Tool name" }) do
             F.Pickup = F:Node("ProximityPrompt", "ModulePrompt", Part)
             F.Tool.Parent = nil
         end
-        assert(F:Begin())
+        F:Start()
         F:Advance(3)
-        assert(F.LockCalls == 0 and F.PickupCalls == 0, "An invalid nested name authorized lock use")
+        assert(F.PickupCalls == 0)
         F:AssertReported(Invalid)
         F:AssertIdle()
     end)
 end
 
 for _, ID in ipairs({ false, "requested-item" }) do
-    check("sibling same-name Tools within one new wrapper remain ambiguous, ID=" .. tostring(ID), function()
-        local F = fixture()
+    check("sibling same-name Tools within a new wrapper stay ambiguous, ID=" .. tostring(ID), function()
+        local F = pendingFixture()
         local OtherPickup
         F.OnDrop = function()
             F.DropModel, F.Pickup = F:MakeDrop({ Class = "Tool", Wrapper = "Folder", ID = ID })
@@ -732,19 +1251,18 @@ for _, ID in ipairs({ false, "requested-item" }) do
             OtherPickup = F:Node("ProximityPrompt", "ModulePrompt", Part)
             F.Tool.Parent = nil
         end
-        assert(F:Begin())
+        F:Start()
         F:Advance(0.5)
-        assert(F.Controller:IsBusy() and F.LockStarts == 0 and F.Pickup.Enabled and OtherPickup.Enabled,
-            "A wrapper with multiple plausible named items authorized lock use")
+        assert(F.Controller.Active.Drop == nil and F.Pickup.Enabled and OtherPickup.Enabled)
         F:Advance(2.5)
-        assert(F.LockStarts == 0 and F.PickupCalls == 0 and F.DropModel.Parent == F.Drops)
+        assert(F.PickupCalls == 0 and F.DropModel.Parent == F.Drops)
         F:AssertReported("ambiguous sibling items")
         F:AssertIdle()
     end)
 end
 
-check("a named item without a prompt cannot borrow a different-name sibling Tool's pickup", function()
-    local F = fixture()
+check("a named Tool cannot borrow a different-name sibling's pickup", function()
+    local F = pendingFixture()
     local OtherPickup
     F.OnDrop = function()
         F.DropModel = F:MakeDrop({ Class = "Tool", Wrapper = "Folder", NoPrompt = true })
@@ -754,93 +1272,32 @@ check("a named item without a prompt cannot borrow a different-name sibling Tool
         OtherPickup = F:Node("ProximityPrompt", "ModulePrompt", Part)
         F.Tool.Parent = nil
     end
-    assert(F:Begin())
+    F:Start()
     F:Advance(0.5)
-    assert(F.Controller:IsBusy() and F.LockStarts == 0 and OtherPickup.Enabled,
-        "A different-name sibling's descendant prompt confirmed the requested item")
+    assert(F.Controller.Active.Drop == nil and OtherPickup.Enabled)
     F:Advance(2.5)
-    assert(F.LockStarts == 0 and F.PickupCalls == 0 and OtherPickup.Enabled and F.DropModel.Parent == F.Drops)
+    assert(F.PickupCalls == 0 and OtherPickup.Enabled and F.DropModel.Parent == F.Drops)
     F:AssertDropReason("waiting for the pickup prompt")
     F:AssertIdle()
 end)
 
-check("conflicting same-name matched drops remain ambiguous until only one remains", function()
-    local F = fixture()
-    local Other
-    F.OnDrop = function()
-        F.DropModel, F.Pickup = F:MakeDrop()
-        Other = F:MakeDrop()
-        F.Tool.Parent = nil
-    end
-    F:Begin()
-    F:Advance(0.5)
-    assert(F.LockCalls == 0 and F.Controller:IsBusy())
-    Other:Destroy()
-    F:Settle()
-    assert(F.LockCalls == 1)
-    F.LockHost:SetAttribute("Locked", false)
-    F:Settle()
-    F:AssertIdle()
-end)
-
-check("an unequipped original tool in Backpack is still owned and cannot confirm a drop", function()
-    local F = fixture()
-    F.OnDrop = function()
-        F.DropModel, F.Pickup = F:MakeDrop()
-        F.Tool.Parent = F.Backpack
-    end
-    F:Begin()
-    F:Advance(0.5)
-    assert(F.LockCalls == 0 and F.Controller:IsBusy())
-    F.Tool.Parent = nil
-    F:Settle()
-    assert(F.LockCalls == 1 and F.Consumed == 0)
-    F.LockHost:SetAttribute("Locked", false)
-    F:Settle()
-    F:AssertIdle()
-end)
-
-check("a disabled pickup becomes usable only after replication enables it", function()
-    local F = fixture()
+check("a disabled pickup is reconsidered when replication enables it", function()
+    local F = pendingFixture()
     F.OnDrop = function()
         F.Tool.Parent = nil
         F.DropModel, F.Pickup = F:MakeDrop({ Enabled = false })
     end
-    F:Begin()
+    F:Start()
     F:Advance(0.6)
-    assert(F.LockCalls == 0)
+    assert(F.Controller.Active.Drop == nil)
     F.Pickup.Enabled = true
     F:Settle()
-    assert(F.LockCalls == 1)
-    F.LockHost:SetAttribute("Opened", true)
-    F:Settle()
-    F:AssertIdle()
+    assert(F.Controller.Active.Drop == F.DropModel)
+    complete(F, "Opened")
 end)
 
-check("inventory recovery before a deferred lock worker runs prevents consumption", function()
-    local F = fixture()
-    F:Begin()
-    -- Keep the replicated dropped model present to isolate inventory revalidation.
-    F.Tool.Parent = F.Backpack
-    F:Settle()
-    assert(F.LockStarts == 0 and F.Consumed == 0,
-        "Deferred lock dispatched after inventory recovery; consumed=" .. F.Consumed)
-    F:Advance(10)
-    F:AssertIdle()
-end)
-
-check("a dropped model removed before deferred dispatch cannot authorize lock use", function()
-    local F = fixture()
-    F:Begin()
-    F.DropModel:Destroy()
-    F:Settle()
-    assert(F.LockStarts == 0, "Deferred lock dispatched after its confirmed drop disappeared")
-    F:Advance(7)
-    F:AssertIdle()
-end)
-
-check("the original Tool can be reparented directly into Drops and recovered as the same instance", function()
-    local F = fixture()
+check("the exact original Tool can be reparented into Drops and recovered", function()
+    local F = pendingFixture()
     local Part = F:Node("Part", "Handle", F.Tool)
     Part.Position = vector(4)
     local Pickup = F:Node("ProximityPrompt", "ModulePrompt", Part)
@@ -848,105 +1305,16 @@ check("the original Tool can be reparented directly into Drops and recovered as 
         F.DropModel, F.Pickup = F.Tool, Pickup
         F.Tool.Parent = F.Drops
     end
-    assert(F:Begin())
-    F:Settle()
-    assert(F.Tool.Parent == F.Drops and F.LockCalls == 1 and F.PickupCalls == 0,
-        "Direct Tool reparenting never confirmed a usable drop")
-    F.LockHost:SetAttribute("Locked", false)
-    F:Settle()
-    assert(F.Returned == F.Tool and F.Tool.Parent == F.Backpack and F.PickupCalls == 1,
-        "Recovery failed to preserve the directly dropped Tool instance")
-    F:Advance(10)
-    assert(F.LockCalls == 1 and F.PickupCalls == 1)
-    F:AssertIdle()
+    F:Start()
+    assert(F.Tool.Parent == F.Drops and F.Controller.Active.Drop == F.Tool)
+    complete(F)
+    assert(F.Returned == F.Tool and F.Tool.Parent == F.Backpack)
 end)
-
-check("a new missing-ID recovery Tool before deferred lock dispatch prevents consumption", function()
-    local F = fixture()
-    assert(F:Begin())
-    F.Returned = F:Node("Tool", F.Tool.Name, F.Backpack)
-    assert(F.Returned:GetAttribute("ID") == nil and F.DropModel.Parent == F.Drops)
-    F:Settle()
-    assert(F.LockStarts == 0 and F.Consumed == 0, "Deferred lock consumed a returned missing-ID Tool")
-    F:Advance(10)
-    F:AssertIdle()
-end)
-
-for _, Competitor in ipairs({ "second missing-ID candidate", "exact-ID competitor" }) do
-    check(Competitor .. " before deferred dispatch prevents use of the selected drop", function()
-        local F = fixture()
-        F.OnDrop = function()
-            F.DropModel, F.Pickup = F:MakeDrop({ ID = false })
-            F.Tool.Parent = nil
-        end
-        assert(F:Begin())
-        assert(F.LockStarts == 0 and not F.Pickup.Enabled,
-            "Initial missing-ID drop was not selected before the deferred race")
-        local ID = Competitor == "exact-ID competitor" and F.Tool:GetAttribute("ID") or false
-        local Other, OtherPickup = F:MakeDrop({ ID = ID })
-        F:Settle()
-        assert(F.LockStarts == 0 and F.Consumed == 0,
-            "Deferred worker used a stale selection after " .. Competitor .. " appeared")
-        F:Advance(7)
-        assert(F.LockStarts == 0 and Other.Parent == F.Drops and OtherPickup.Enabled)
-        for _, Event in ipairs(F.Events) do
-            assert(Event.Kind ~= "pickup" or Event.Prompt ~= OtherPickup, "Recovery picked an unconfirmed competitor")
-        end
-        F:AssertIdle()
-    end)
-end
-
-check("replacing a wrapper's inner item before deferred dispatch cannot authorize lock use", function()
-    local F = fixture()
-    local Item
-    F.RecoverOnPickup = false
-    F.OnDrop = function()
-        local Part
-        F.DropModel, F.Pickup, Part, Item = F:MakeDrop({ Class = "Tool", Wrapper = "Folder", NoPrompt = true })
-        F.Pickup = F:Node("ProximityPrompt", "ModulePrompt", F.DropModel)
-        F.Tool.Parent = nil
-    end
-    assert(F:Begin())
-    local Wrapper, Pickup = F.DropModel, F.Pickup
-    assert(F.LockStarts == 0 and not Pickup.Enabled, "The original inner item was never selected before replacement")
-    Item:Destroy()
-    local Replacement = F:Node("Tool", F.Tool.Name, Wrapper)
-    Replacement:SetAttribute("ID", F.Tool:GetAttribute("ID"))
-    local Part = F:Node("Part", "Handle", Replacement)
-    Part.Position = vector(4)
-    assert(Wrapper.Parent == F.Drops and Pickup.Parent == Wrapper and Replacement ~= Item,
-        "Replacement changed the wrapper or its direct pickup prompt")
-    F:Settle()
-    assert(F.LockStarts == 0 and F.Consumed == 0, "The stable wrapper and prompt concealed a replaced inner item")
-    F:Advance(3.1)
-    assert(F.LockStarts == 0 and Wrapper.Parent == F.Drops and Pickup.Parent == Wrapper)
-    F:AssertIdle()
-end)
-
-for _, Invalid in ipairs({ "removed pickup", "renamed pickup", "removed Handle", "distant drop", "changed ID" }) do
-    check("a " .. Invalid .. " before deferred dispatch cannot authorize lock use", function()
-        local F = fixture()
-        assert(F:Begin())
-        if Invalid == "removed pickup" then F.Pickup:Destroy()
-        elseif Invalid == "renamed pickup" then F.Pickup.Name = "PendingPrompt"
-        elseif Invalid == "removed Handle" then
-            local Part = F.DropModel.PrimaryPart
-            F.DropModel.PrimaryPart = nil
-            Part:Destroy()
-        elseif Invalid == "distant drop" then F.DropModel.PrimaryPart.Position = vector(30.01)
-        else F.DropModel:SetAttribute("ID", "someone-else") end
-        F:Settle()
-        assert(F.LockStarts == 0 and F.Consumed == 0, "Deferred worker used a " .. Invalid)
-        F:Advance(7)
-        assert(F.LockStarts == 0)
-        F:AssertIdle()
-    end)
-end
 
 for _, Case in ipairs({
     { Label = "no new drop", Reason = "no new drop replicated" },
     { Label = "original still owned", Owned = true, Drop = {},
-        Reason = "item is still in inventory; drop was not accepted" },
+        Reason = "item is still in inventory; drop was not observed" },
     { Label = "missing physical part", Drop = { NoPart = true, NoPrompt = true },
         Reason = "waiting for a physical part" },
     { Label = "missing ModulePrompt", Drop = { NoPrompt = true }, Reason = "waiting for the pickup prompt" },
@@ -957,256 +1325,638 @@ for _, Case in ipairs({
     { Label = "disabled pickup", Drop = { Enabled = false }, Reason = "pickup prompt is disabled" },
 }) do
     check("drop timeout reports " .. Case.Label .. " at the three-second bound", function()
-        local F = fixture()
+        local F = pendingFixture()
         F.OnDrop = function()
             if Case.Drop then F.DropModel, F.Pickup = F:MakeDrop(Case.Drop) end
             if Case.Ambiguous then F:MakeDrop(Case.Drop) end
             if not Case.Owned then F.Tool.Parent = nil end
         end
-        assert(F:Begin())
+        F:Start()
         F:Advance(2.75)
-        assert(F.Controller:IsBusy() and F.LockStarts == 0 and #F.Notifications == 0,
-            "Drop confirmation ended before its three-second deadline")
+        assert(F.Controller:IsBusy() and F.LockStarts == 1 and #F.Notifications == 0)
         F:Advance(0.25)
-        assert(F.LockStarts == 0 and F.PickupCalls == 0)
+        assert(F.PickupCalls == 0)
         F:AssertDropReason(Case.Reason)
         F:AssertIdle()
         F:Advance(20)
-        assert(F.LockStarts == 0 and F.PickupCalls == 0, "Timed-out confirmation restarted later")
+        F:AssertSingleDispatch()
+        assert(F.PickupCalls == 0)
     end)
 end
 
-for _, Confirmation in ipairs({ "Locked", "Opened", "destroyed prompt" }) do
-    check("pickup waits for server confirmation: " .. Confirmation, function()
-        local F = fixture()
-        F:Begin()
-        F:Settle()
-        assert(F.LockCalls == 1 and F.PickupCalls == 0 and not F.Pickup.Enabled)
-        assert(F.Tool.Parent == nil and F.DropModel.Parent == F.Drops)
-        F:Advance(0.5)
-        assert(F.PickupCalls == 0, "Pickup used elapsed time as unlock confirmation")
-        if Confirmation == "Locked" then F.LockHost:SetAttribute("Locked", false)
-        elseif Confirmation == "Opened" then F.LockHost:SetAttribute("Opened", true)
-        else F.Lock:Destroy() end
-        F:Settle()
-        assert(F.PickupCalls == 1 and F.Tool.Parent == F.Backpack)
-        F:Advance(10)
-        assert(F.LockCalls == 1, "Lock was replayed after recovery")
-        F:AssertIdle()
-    end)
-end
-
-check("false native return without server unlock recovers once without consuming the item", function()
-    local F = fixture()
-    F.LockResult = false
-    F:Begin()
-    F:Settle()
-    F:Advance(2.9)
-    assert(F.LockCalls == 1 and F.PickupCalls == 0)
-    F:Advance(0.2)
-    assert(F.LockHost:GetAttribute("Locked") == true and F.PickupCalls == 1 and #F.Notifications > 0)
-    F:Advance(20)
-    assert(F.LockCalls == 1 and F.PickupCalls == 1)
-    F:AssertIdle()
-end)
-
-check("delayed inventory recovery keeps the sequence busy without repeating either dispatch", function()
-    local F = fixture()
-    F.OnLock = function() F.LockHost:SetAttribute("Opened", true) end
-    F.OnPickup = function() F.Scheduler:After(0.8, function() F:Recover(true) end) end
-    F:Begin()
-    F:Settle()
-    assert(F.Controller:IsBusy() and F.PickupCalls == 1)
-    F:Advance(0.5)
-    assert(F.Controller:IsBusy() and F.LockCalls == 1 and F.PickupCalls == 1)
-    F:Advance(0.31)
-    assert(F.Returned ~= F.Tool and F.Returned.Parent == F.Backpack)
-    F:AssertIdle()
-end)
-
-for _, Clone in ipairs({ false, true }) do
-    check("recovery accepts a missing-ID " .. (Clone and "new same-name Tool" or "original Tool instance"), function()
-        local F = fixture()
-        local Existing = F:Node("Tool", F.Tool.Name, F.Backpack)
-        F.OnLock = function() F.LockHost:SetAttribute("Locked", false) end
-        F.OnPickup = function() F:Recover(Clone, false) end
-        assert(F:Begin())
-        F:Settle()
-        assert(F.Returned ~= Existing and (F.Returned ~= F.Tool) == Clone)
-        assert(F.Returned.Parent == F.Backpack and F.Returned:GetAttribute("ID") == nil,
-            "Recovery fixture did not return a missing-ID Tool")
-        assert(F.LockCalls == 1 and F.PickupCalls == 1)
-        F:AssertIdle()
-        F:Advance(10)
-        assert(F.LockCalls == 1 and F.PickupCalls == 1, "Recovered item caused another dispatch")
-    end)
-end
-
-check("missing pickup prompt times out and late replication cannot restart the sequence", function()
-    local F = fixture()
+check("a late pickup prompt cannot restart a timed-out sequence", function()
+    local F = pendingFixture()
     F.OnDrop = function()
         F.Tool.Parent = nil
         F.DropModel = F:MakeDrop({ NoPrompt = true })
     end
-    F:Begin()
+    F:Start()
     F:Advance(3.1)
     F.Pickup = F:Node("ProximityPrompt", "ModulePrompt", F.DropModel)
     F:Advance(20)
-    assert(F.LockCalls == 0 and F.PickupCalls == 0)
+    assert(F.LockStarts == 1 and F.PickupCalls == 0 and F.Pickup.Enabled)
     F:AssertIdle()
 end)
 
-check("existing identical tools and a returned wrong ID do not count as recovery", function()
+check("delayed inventory restoration stays busy without repeating use or pickup", function()
+    local F = fixture()
+    F.OnPickup = function() F.Scheduler:After(0.8, function() F:Recover(true) end) end
+    F:Start()
+    F:Advance(0.2)
+    assert(F.Controller:IsBusy() and F.PickupCalls == 1)
+    F:Advance(0.5)
+    assert(F.Controller:IsBusy() and F.LockStarts == 1 and F.PickupStarts == 1)
+    F:Advance(0.31)
+    assert(F.Returned ~= F.Tool and F.Returned.Parent == F.Backpack)
+    F:AssertSuccess()
+end)
+
+for _, Clone in ipairs({ false, true }) do
+    check("recovery accepts a missing-ID " .. (Clone and "new same-name Tool" or "original Tool"), function()
+        local F = fixture()
+        local Existing = F:Node("Tool", F.Tool.Name, F.Backpack)
+        F.OnPickup = function() F:Recover(Clone, false) end
+        F:Start()
+        F:Advance(0.2)
+        assert(F.Returned ~= Existing and (F.Returned ~= F.Tool) == Clone)
+        assert(F.Returned.Parent == F.Backpack and F.Returned:GetAttribute("ID") == nil)
+        F:AssertSuccess()
+        F:Advance(10)
+        F:AssertSingleDispatch()
+    end)
+end
+
+check("existing identical inventory and a returned wrong ID do not confirm recovery", function()
     local F = fixture()
     local Existing = F:Node("Tool", F.Tool.Name, F.Backpack)
     Existing:SetAttribute("ID", F.Tool:GetAttribute("ID"))
-    F.OnLock = function() F.LockHost:SetAttribute("Locked", false) end
     F.RecoverOnPickup = false
-    F:Begin()
-    F:Settle()
+    F:Start()
+    F:Advance(0.2)
     assert(F.Controller:IsBusy() and F.PickupCalls == 1)
     local Wrong = F:Node("Tool", F.Tool.Name, F.Backpack)
     Wrong:SetAttribute("ID", "wrong-item")
     F:Advance(0.4)
-    assert(F.Controller:IsBusy(), "An unrelated inventory tool completed recovery")
+    assert(F.Controller:IsBusy(), "An unrelated Tool completed recovery")
     F:Recover(true)
     F:Settle()
-    F:AssertIdle()
+    F:AssertSuccess()
 end)
 
-check("missing pickup confirmation releases busy at the bounded recovery timeout", function()
+check("missing inventory confirmation warns at the bounded recovery timeout", function()
     local F = fixture()
-    F.OnLock = function() F.LockHost:SetAttribute("Locked", false) end
     F.RecoverOnPickup = false
-    F:Begin()
-    F:Settle()
-    F:Advance(3.1)
-    assert(F.LockCalls == 1 and F.PickupCalls == 1 and F.Pickup.Enabled and #F.Notifications > 0)
-    F:Advance(20)
-    assert(F.LockCalls == 1 and F.PickupCalls == 1)
+    F:Start()
+    F:Advance(0.2)
+    F:Advance(2.9)
+    assert(F.Controller:IsBusy() and F.PickupStarts == 1)
+    F:Advance(0.2)
+    assert(F.Pickup.Enabled and F.PickupCalls == 1)
     F:AssertIdle()
+    F:AssertWarning("pickup was not confirmed")
+    assert(not pcall(function() F:AssertSuccess() end))
+    F:Advance(20)
+    F:AssertSingleDispatch()
 end)
 
-for _, Failure in ipairs({ "drop", "lock", "pickup" }) do
-    check("throwing native/remote " .. Failure .. " releases busy and restores prompts", function()
+check("blocked pickup is cancelled at timeout and cannot return later", function()
+    local F = fixture()
+    F.PickupDelay = 60
+    F:Start()
+    F:Advance(0.2)
+    assert(F.PickupStarts == 1 and F.PickupCalls == 0)
+    F:Advance(3.1)
+    F:AssertIdle()
+    assert(F.Scheduler.CancelCount > 0)
+    F:Advance(100)
+    assert(F.PickupCalls == 0 and F.Scheduler:Pending() == 0)
+    F:AssertSingleDispatch()
+end)
+
+check("old native worker completion cannot clear a newer recovery worker", function()
+    local F = pendingFixture()
+    F.OnLock = function()
+        F.Controller:Cancel(true)
+        assert(F.Controller.Active.Phase == "recovering")
+    end
+    F.PickupDelay = 60
+    F:Start()
+    assert(F.PickupStarts == 1 and F.PickupCalls == 0 and F.Controller.Active.Worker ~= nil,
+        "Returning use worker cleared the pending pickup worker")
+    F:Advance(3.1)
+    F:AssertIdle()
+    F:Advance(100)
+    assert(F.PickupCalls == 0 and F.Scheduler:Pending() == 0)
+    F:AssertSingleDispatch()
+end)
+
+check("inline Triggered and ChildAdded with a throwing drop cancel native use before pickup", function()
+    local F = pendingFixture()
+    F.Lock.Triggered.Inline, F.Drops.ChildAdded.Inline = true, true
+    F.AfterTriggerDelay = 60
+    local UseWorker, ReachedNativeWait
+    F.OnLockStart = function() UseWorker = coroutine.running() end
+    F.OnDrop = function()
+        assert(coroutine.running() == UseWorker, "Triggered did not run inline inside native use")
+        F.Tool.Parent = nil
+        F.DropModel, F.Pickup = F:MakeDrop()
+        assert(F.Controller.Active.Drop == F.DropModel and F.PickupStarts == 0,
+            "Synchronous ChildAdded did not confirm its drop while use was pending")
+        error("drop wrapper failed after synchronous replication")
+    end
+    F.OnLock = function()
+        ReachedNativeWait = true
+        assert(F.Controller:IsBusy() and F.Controller.Active.Worker == UseWorker,
+            "Nested cancellation cleared the worker before it could be stopped")
+        assert(F.PickupStarts == 0, "Pickup started inside the still-running native use")
+    end
+    F.OnPickup = function()
+        assert(ReachedNativeWait and F.Scheduler.Cancelled[UseWorker]
+            and coroutine.status(UseWorker) == "dead", "Pickup preceded separate cancellation of native use")
+        F:Recover()
+    end
+    F:Start()
+    F:AssertIdle()
+    F:AssertPreserved()
+    F:AssertWarning("drop failed")
+    F:AssertResult(true, false, true, false)
+    assert(F.PickupCalls == 1 and F.LockReturns == 0)
+    F:Advance(100)
+    assert(F.LockReturns == 0 and F.Scheduler:Pending() == 0)
+    F:AssertSingleDispatch()
+end)
+
+check("inline preservation failure keeps busy until its native caller is separately cancelled", function()
+    local F = pendingFixture()
+    F.Lock.Triggered.Inline = true
+    F.ConsumeBeforeTrigger, F.AfterTriggerDelay = true, 60
+    local UseWorker, DeferredFinish
+    F.OnLockStart = function() UseWorker = coroutine.running() end
+    F.OnLock = function()
+        DeferredFinish = true
+        assert(F.Controller:IsBusy() and F.Controller.Active.Worker == UseWorker,
+            "Synchronous finish released the still-running native worker")
+        assert(F.Controller.LastResult == nil and F.PickupStarts == 0)
+    end
+    F:Start()
+    assert(DeferredFinish and F.Scheduler.Cancelled[UseWorker] and coroutine.status(UseWorker) == "dead")
+    assert(F.Consumed == 1 and F.LockReturns == 0 and F.DropCalls == 0 and F.PickupStarts == 0)
+    F:AssertIdle()
+    F:AssertWarning("preserv")
+    F:AssertResult(true, false, false, false)
+    F:Advance(100)
+    assert(F.LockReturns == 0 and F.Scheduler:Pending() == 0)
+end)
+
+check("inline native use destroys the resolved prompt then yields without early pickup", function()
+    local F = fixture()
+    F.Lock.Triggered.Inline, F.Drops.ChildAdded.Inline = true, true
+    F.AfterTriggerDelay = 0.8
+    F.OnLock = function()
+        assert(F.Controller.Active.Drop == F.DropModel and F.PickupStarts == 0)
+        F.Lock:Destroy()
+    end
+    F:Start()
+    F:Advance(0.2)
+    assert(F.ServerAcks == 1 and F.LockReturns == 0 and F.PickupStarts == 0 and F.Controller:IsBusy())
+    F:Advance(0.6)
+    F:AssertSuccess()
+    F:Advance(100)
+    F:AssertSingleDispatch()
+end)
+
+for _, Delivery in ipairs({ "inline", "queued" }) do
+    check(Delivery .. " game Triggered callback sees normal Enabled state before game resolution", function()
         local F = fixture()
-        if Failure == "drop" then F.OnDrop = function() error("drop failed") end
-        elseif Failure == "lock" then F.LockThrows = true
-        else
-            F.PickupThrows = true
-            F.OnLock = function() F.LockHost:SetAttribute("Locked", false) end
-        end
-        F:Begin()
+        F.Lock.Triggered.Inline = Delivery == "inline"
+        F.Lock.Triggered.Deferred = Delivery == "queued"
+        assert(F:Begin())
+        local Observed = 0
+        -- Register after the controller to exercise a game callback whose turn
+        -- comes after requestDrop has already run inside the same Triggered event.
+        local GameConnection = F.Lock.Triggered:Connect(function(Player)
+            assert(Player == F.Player and F.Lock.Enabled, "Controller disabled a pending game use callback")
+            Observed += 1
+        end)
+        F:Settle()
+        assert(Observed == 1 and F.DropCalls == 1 and F.Lock.Enabled and F.PickupCalls == 0)
+        GameConnection:Disconnect()
+        F:Advance(0.2)
+        assert(not F.Lock.Enabled, "Cleanup re-enabled the game's resolved lock")
+        F:AssertSuccess()
+        F:Advance(100)
+        assert(not F.Lock.Enabled)
+        F:AssertSingleDispatch()
+    end)
+end
+
+-- These races now guard the deferred pickup, never a lock fired while dropped.
+local function preparePickup(F)
+    F:Start()
+    F:Confirm()
+    F.Controller:Step()
+    assert(F.PickupStarts == 0 and F.Controller.Active.Phase == "recovering")
+end
+
+for _, Returned in ipairs({ "original", "missing-ID clone" }) do
+    check("inventory returns before deferred pickup: " .. Returned, function()
+        local F = pendingFixture()
+        preparePickup(F)
+        if Returned == "original" then F.Tool.Parent = F.Backpack
+        else F.Returned = F:Node("Tool", F.Tool.Name, F.Backpack) end
+        F:Settle()
+        F:Advance(10)
+        assert(F.LockStarts == 1 and F.PickupStarts == 0 and F.Consumed == 0,
+            "Deferred pickup ignored already restored inventory")
+        F:AssertIdle()
+    end)
+end
+
+for _, Invalid in ipairs({ "removed root", "removed pickup", "renamed pickup", "removed Handle", "distant drop", "changed ID" }) do
+    check("deferred pickup revalidates a " .. Invalid, function()
+        local F = pendingFixture()
+        preparePickup(F)
+        if Invalid == "removed root" then F.DropModel:Destroy()
+        elseif Invalid == "removed pickup" then F.Pickup:Destroy()
+        elseif Invalid == "renamed pickup" then F.Pickup.Name = "PendingPrompt"
+        elseif Invalid == "removed Handle" then
+            local Part = F.DropModel.PrimaryPart
+            F.DropModel.PrimaryPart = nil
+            Part:Destroy()
+        elseif Invalid == "distant drop" then F.DropModel.PrimaryPart.Position = vector(30.01)
+        else F.DropModel:SetAttribute("ID", "someone-else") end
         F:Settle()
         F:Advance(7)
-        assert(F.LockCalls <= 1 and F.PickupCalls <= 1 and #F.Notifications > 0)
-        if F.Pickup then assert(F.Pickup.Enabled, "Pickup prompt was not restored after failure") end
+        assert(F.PickupStarts == 0 and F.LockStarts == 1, "Deferred pickup used a stale drop selection")
         F:AssertIdle()
-        if Failure == "drop" then
-            F.OnDrop = nil
-            F.OnLock = function() F.LockHost:SetAttribute("Opened", true) end
-            assert(F:Begin(), "Failed preparation left the controller unusable")
-            F:Settle()
-            F:AssertIdle()
-        end
+        F:AssertReported(Invalid)
     end)
 end
 
-for _, Kind in ipairs({ "lock", "pickup" }) do
-    check("a blocked native " .. Kind .. " call times out and cannot complete later", function()
-        local F = fixture()
-        if Kind == "lock" then F.LockDelay = 60
-        else
-            F.PickupDelay = 60
-            F.OnLock = function() F.LockHost:SetAttribute("Locked", false) end
+for _, Competitor in ipairs({ "second missing-ID candidate", "exact-ID competitor" }) do
+    check("deferred pickup rejects changed matching after " .. Competitor, function()
+        local F = pendingFixture()
+        F.OnDrop = function()
+            F.DropModel, F.Pickup = F:MakeDrop({ ID = false })
+            F.Tool.Parent = nil
         end
-        F:Begin()
+        preparePickup(F)
+        local ID = Competitor == "exact-ID competitor" and F.Tool:GetAttribute("ID") or false
+        local Other, OtherPickup = F:MakeDrop({ ID = ID })
         F:Settle()
-        assert(F.Controller:IsBusy())
-        F:Advance(3.1)
+        F:Advance(7)
+        assert(F.PickupStarts == 0 and Other.Parent == F.Drops and OtherPickup.Enabled,
+            "Deferred pickup used or switched to an unconfirmed competing item")
         F:AssertIdle()
-        assert(F.Scheduler.CancelCount > 0, "Suspended native worker was not cancelled")
-        F:Advance(100)
-        assert(F.Consumed == 0 and (Kind ~= "lock" or F.LockCalls == 0))
-        assert(F.Scheduler:Pending() == 0, "A native worker survived its timeout")
+        F:AssertReported(Competitor)
     end)
 end
 
-check("native zero-hold rewrites restore the selected guard after success or failure", function()
-    for _, Throws in ipairs({ false, true }) do
-        local F = fixture()
-        F.RawHoldDuration = 0
-        F.LockThrows = Throws
-        F:Begin()
-        F:Settle()
-        assert(F.Lock.HoldDuration == 0.15, "Native hold rewrite leaked after lock dispatch")
-        if not Throws then F.LockHost:SetAttribute("Locked", false) end
-        F:Settle()
-        assert(F.Lock.HoldDuration == 0.15 and F.Pickup.HoldDuration == 0.8)
-        F:AssertIdle()
+check("replacing a wrapper's inner Tool invalidates the deferred pickup", function()
+    local F = pendingFixture()
+    local Item
+    F.OnDrop = function()
+        local Part
+        F.DropModel, F.Pickup, Part, Item = F:MakeDrop({ Class = "Tool", Wrapper = "Folder", NoPrompt = true })
+        F.Pickup = F:Node("ProximityPrompt", "ModulePrompt", F.DropModel)
+        F.Tool.Parent = nil
     end
-end)
-
-check("cancelling a blocked zero-hold worker restores current settings and unload originals", function()
-    local F = fixture()
-    F.RawHoldDuration, F.LockDelay = 0, 60
-    F:Begin()
+    preparePickup(F)
+    local Wrapper, Pickup = F.DropModel, F.Pickup
+    Item:Destroy()
+    local Replacement = F:Node("Tool", F.Tool.Name, Wrapper)
+    Replacement:SetAttribute("ID", F.Tool:GetAttribute("ID"))
+    local Part = F:Node("Part", "Handle", Replacement)
+    Part.Position = vector(4)
     F:Settle()
-    assert(F.Lock.HoldDuration == 0)
-    F:SetToggle("InstantPrompts", false)
-    F:SetToggle("InfiniteItemsToggle", false)
-    F:Settle()
-    assert(F.Lock.HoldDuration == 0.8, "Cancellation restored stale Instant Prompts settings")
+    F:Advance(7)
+    assert(F.PickupStarts == 0 and Wrapper.Parent == F.Drops and Pickup.Parent == Wrapper,
+        "Stable wrapper and prompt concealed a replaced Tool")
     F:AssertIdle()
-    F:Unload()
-    F:Advance(100)
-    assert(F.Lock.HoldDuration == 0.8 and F.LockCalls == 0 and F.Consumed == 0)
+    F:AssertReported("replaced nested Tool")
 end)
 
 for _, Stop in ipairs({ "toggle", "selection", "unload" }) do
-    for _, Phase in ipairs({ "dropping", "using", "blocked use", "recovering" }) do
-        check(Stop .. " during " .. Phase .. " cancels use and prevents delayed replay", function()
-            local F = fixture()
-            if Phase == "dropping" then
+    for _, Phase in ipairs({ "starting", "blocked starting", "pending drop", "confirming", "blocked confirming", "recovering" }) do
+        check(Stop .. " during " .. Phase .. " preserves recovery without another unlock", function()
+            local F = pendingFixture()
+            if Phase == "blocked starting" then F.LockDelay = 60
+            elseif Phase == "pending drop" then
                 F.OnDrop = function()
                     F.Scheduler:After(0.5, function()
                         F.Tool.Parent = nil
                         F.DropModel, F.Pickup = F:MakeDrop()
                     end)
                 end
-            elseif Phase == "blocked use" then F.LockDelay = 60
-            elseif Phase == "recovering" then
-                F.RecoverOnPickup = false
-                F.OnLock = function() F.LockHost:SetAttribute("Locked", false) end
-            end
-            F:Begin()
-            F:Settle()
-            local Calls = F.LockCalls
+            elseif Phase == "blocked confirming" then F.AfterTriggerDelay = 60
+            elseif Phase == "recovering" then F.PickupDelay = 0.6 end
+            assert(F:Begin())
+            if Phase ~= "starting" then F:Settle() end
+            if Phase == "recovering" then F:Confirm(); F:Settle() end
+            local Calls = F.LockStarts
             if Stop == "toggle" then F:SetToggle("InfiniteItemsToggle", false)
             elseif Stop == "selection" then F:Select({})
             else F:Unload() end
             F:Settle()
-            if Phase == "dropping" and Stop ~= "unload" then
-                assert(F.Controller:IsBusy() and F.Lock.HoldDuration >= 0.15,
-                    "Cancelled delayed drop lost its recovery/hold guard")
-                F:Advance(0.6)
-                assert(F.PickupCalls == 1, "Cancelled delayed drop was not recovered")
-            end
-            if Phase == "recovering" and Stop ~= "unload" then F:Advance(3.1) end
+            if Phase == "pending drop" then
+                assert(F.Controller:IsBusy() and F.Drops.ChildAdded:Count() == 1,
+                    "Cancellation discarded an already pending remote drop")
+                F:Advance(0.5)
+                assert(F.PickupCalls == 1, "Pending drop was not recovered after cancellation/unload")
+            elseif Phase == "recovering" then F:Advance(0.61) end
             F:AssertIdle()
-            if F.Pickup then assert(F.Pickup.Enabled, "Cancellation left pickup disabled") end
+            F:AssertPreserved()
             F:Advance(100)
-            assert(F.LockCalls == Calls and F.Consumed == 0, "A cancelled lock worker dispatched later")
-            if Stop == "unload" then assert(F.Heartbeat:Count() == 0, "Heartbeat survived unload") end
+            assert(F.LockStarts == Calls and F.Scheduler:Pending() == 0)
+            F:AssertSingleDispatch()
+            if Stop == "unload" then assert(F.Heartbeat:Count() == 0, "Recovery heartbeat survived completed unload") end
         end)
     end
 end
 
-check("disabled toggle and empty selection keep locks/pickups gated during recovery", function()
-    local F = fixture()
-    F.RecoverOnPickup = false
-    F:Begin()
+for _, Stop in ipairs({ "toggle", "unload" }) do
+    check(Stop .. " retains a pending drop deadline when replication never arrives", function()
+        local F = pendingFixture()
+        F.OnDrop = function() end
+        F:Start()
+        if Stop == "unload" then F:Unload() else F:SetToggle("InfiniteItemsToggle", false) end
+        F:Settle()
+        assert(F.Controller:IsBusy() and F.Drops.ChildAdded:Count() == 1)
+        F:Advance(3.1)
+        F:AssertIdle()
+        F:AssertPreserved()
+        assert(F.PickupStarts == 0 and F.LockStarts == 1)
+        F:Advance(100)
+        assert(F.Scheduler:Pending() == 0)
+        if Stop == "unload" then assert(F.Heartbeat:Count() == 0) end
+    end)
+end
+
+check("Main initialization uses the original equipped Tool once before observing its drop", function()
+    local F = mainFixture()
+    assert(F.MainContext.IsCurrent() and F.MainContext.CanRecover() and F.MainContext.Enabled())
+    F.Compatible = false
+    assert(not F.MainContext.Enabled(), "Main ignored native prompt compatibility")
+    F.Compatible = true
+    F.ServerAck = false
+    F.OnDrop = function() F.DropModel, F.Pickup = F:MakeDrop() end
+    F.Functions.FirePrompt(F.Lock)
     F:Settle()
+    assert(F.LockStarts == 1 and F.LockCalls == 1 and F.DropCalls == 1 and F:OwnsOriginal(),
+        "Main waited for tool departure before starting native use")
+    assert(F.Controller.Active.Phase == "dropping" and F.Controller.Active.Drop == nil)
+    F.Tool.Parent = F.Backpack
+    F:Settle()
+    assert(F.Controller.Active.Drop == nil and F.PickupStarts == 0,
+        "Backpack ownership was accepted as a confirmed drop")
+    F.Tool.Parent = nil
+    F:Settle()
+    assert(F.Controller.Active.Phase == "confirming" and F.LockStarts == 1)
+    complete(F)
+end)
+
+for _, Owner in ipairs({ "original owner", "cleared global" }) do
+    check("Main unload recovers a pending drop with " .. Owner .. " and preserves original holds", function()
+        local F = mainFixture()
+        F.ServerAck = false
+        F.RawHoldDuration, F.AfterTriggerDelay, F.PickupDelay = 0, 60, 0.2
+        F.OnDrop = function()
+            F.Scheduler:After(0.5, function()
+                F.Tool.Parent = nil
+                F.DropModel, F.Pickup = F:MakeDrop()
+                F.Pickup:SetAttribute("HoldDuration_Old", 0.8)
+                table.insert(F.Objects.Prompts, F.Pickup)
+            end)
+        end
+        F:Start()
+        local State, Deadline = F.Controller.Active, F.Controller.Active.Deadline
+        assert(F.Lock.HoldDuration == 0 and F.LockReturns == 0)
+        if Owner == "cleared global" then F.GameGlobals.Abysall = nil end
+        F:Unload()
+        assert(F.Globals.InfiniteItemsUnloaded and F.Controller.Closing and not F.Controller.Destroyed)
+        assert(F.MainContext.CanRecover() and F.MainContext.IsCurrent() == (Owner == "original owner"))
+        assert(not F:Begin(), "Closing controller accepted a new interaction")
+        assert(F.Controller.Active == State and State.Deadline == Deadline and F.Heartbeat:Count() == 1,
+            "Unload abandoned or extended the accepted drop")
+        assert(F.Lock.HoldDuration == 0.8, "Unload restored a stale native hold rewrite")
+        local Refreshes, Notices = F.RefreshCalls, #F.Notifications
+        F.MainContext.Changed()
+        F.MainContext.Notify("late callback after unload")
+        assert(F.RefreshCalls == Refreshes and #F.Notifications == Notices,
+            "Unloaded Main context refreshed holds or notified")
+        F:Advance(0.5)
+        assert(F.PickupStarts == 1 and F.PickupCalls == 0 and F.Controller:IsBusy())
+        F:Advance(0.21)
+        F:AssertIdle()
+        F:AssertPreserved()
+        F:AssertResult(true, false, true, false)
+        assert(F.Controller.Destroyed and F.Heartbeat:Count() == 0 and F.LockReturns == 0)
+        assert(F.Lock.HoldDuration == 0.8 and F.Pickup.HoldDuration == 0.8,
+            "A delayed worker reapplied Instant Prompts after unload")
+        assert(F.RefreshCalls == Refreshes and #F.Notifications == Notices)
+        F:Advance(100)
+        assert(F.LockReturns == 0 and F.Scheduler:Pending() == 0 and F.Lock.HoldDuration == 0.8)
+        F:AssertSingleDispatch()
+    end)
+end
+
+for _, Phase in ipairs({ "pending drop", "queued pickup" }) do
+    check("Main replacement session blocks old recovery during " .. Phase, function()
+        local F = mainFixture()
+        F.ServerAck, F.RawHoldDuration = false, 0
+        if Phase == "pending drop" then
+            F.OnDrop = function()
+                F.Scheduler:After(0.5, function()
+                    F.Tool.Parent = nil
+                    F.DropModel, F.Pickup = F:MakeDrop()
+                end)
+            end
+        end
+        F:Start()
+        if F.Pickup then F.Pickup:SetAttribute("HoldDuration_Old", 0.8) end
+        F:Unload()
+        if Phase == "queued pickup" then
+            assert(F.Controller.Active.Worker and F.PickupStarts == 0,
+                "The replacement race did not include a queued recovery worker")
+        end
+        local Refreshes, Notices = F.RefreshCalls, #F.Notifications
+        local Replacement = {}
+        F.GameGlobals.Abysall, F.Environment.Abysall = Replacement, Replacement
+        assert(not F.MainContext.IsCurrent() and not F.MainContext.CanRecover(),
+            "Main context lost its captured session owner")
+        F:Settle()
+        F:Advance(1)
+        F:AssertIdle()
+        assert(F.Controller.Destroyed and F.Heartbeat:Count() == 0)
+        assert(F.PickupStarts == 0 and F.DropModel.Parent == F.Drops and F.Pickup.Enabled,
+            "Old controller dispatched recovery into a replacement session")
+        assert(F.Lock.HoldDuration == 0.8 and F.RefreshCalls == Refreshes and #F.Notifications == Notices)
+        F:Advance(100)
+        assert(F.Scheduler:Pending() == 0 and F.PickupStarts == 0)
+        F:AssertSingleDispatch()
+    end)
+end
+
+local function watchMainCallbacks(F)
+    local Calls = { Changed = 0, RestorePrompt = 0, Notify = 0 }
+    for Name in pairs(Calls) do
+        local Original = F.MainContext[Name]
+        F.MainContext[Name] = function(...)
+            Calls[Name] += 1
+            return Original(...)
+        end
+    end
+    return Calls
+end
+
+local function assertSupersededCleanup(F, State, Worker, Calls, Before)
+    assert(not F.Controller:IsBusy() and F.Controller.Destroyed and F.Controller.Replaying == nil)
+    assert(State.Worker == nil and F.Scheduler.Cancelled[Worker] and coroutine.status(Worker) == "dead",
+        "Supersession left the old native coroutine alive")
+    assert(F.Heartbeat:Count() == 0 and F.Drops.ChildAdded:Count() == 0 and F.Lock.Triggered:Count() == 0,
+        "Supersession retained private old listeners")
+    for Name, Count in pairs(Before) do
+        assert(Calls[Name] == Count, "Old controller invoked Main context " .. Name .. " after supersession")
+    end
+    assert(#F.ProtocolErrors == 0, table.concat(F.ProtocolErrors, "; "))
+    F:AssertSingleDispatch()
+end
+
+check("Main closing native use preserves newer prompt settings during deferred cancellation", function()
+    local F = mainFixture()
+    local Calls = watchMainCallbacks(F)
+    F.ServerAck, F.RawHoldDuration, F.AfterTriggerDelay = false, 0, 60
+    F.Lock.Triggered.Inline, F.Drops.ChildAdded.Inline = true, true
+    local State, Worker, Before, LockEnds, PickupEnds
+    F.OnLock = function()
+        State, Worker = F.Controller.Active, coroutine.running()
+        assert(State.Drop == F.DropModel and F.Lock.HoldDuration == 0)
+        F:Unload()
+        assert(F.Controller.Closing and F.Controller:IsBusy() and State.Worker == Worker,
+            "The race did not retain its running use worker until deferred cancellation")
+        local Replacement = {}
+        F.GameGlobals.Abysall, F.Environment.Abysall = Replacement, Replacement
+        F.Lock.HoldDuration, F.Lock.Enabled, F.Lock.Holding = 0.6, false, true
+        F.Pickup.Enabled = false
+        Before, LockEnds, PickupEnds = table.clone(Calls), F.Lock.HoldsEnded, F.Pickup.HoldsEnded
+    end
+    F:Start()
+    assert(State and Before)
+    assertSupersededCleanup(F, State, Worker, Calls, Before)
+    assert(F.Lock.HoldDuration == 0.6 and not F.Lock.Enabled and F.Lock.Holding,
+        "Old native cleanup overwrote the newer owner's lock settings")
+    assert(not F.Pickup.Enabled and F.Lock.HoldsEnded == LockEnds and F.Pickup.HoldsEnded == PickupEnds,
+        "Old cleanup restored the pickup or released a newer native hold")
+    assert(F.LockReturns == 0 and F.PickupStarts == 0)
+    F:Advance(100)
+    assertSupersededCleanup(F, State, Worker, Calls, Before)
+    assert(F.LockReturns == 0 and F.Scheduler:Pending() == 0 and F.Lock.HoldDuration == 0.6
+        and not F.Lock.Enabled and not F.Pickup.Enabled)
+end)
+
+check("Main closing pickup preserves newer duration and disabled state after supersession", function()
+    local F = mainFixture()
+    local Calls = watchMainCallbacks(F)
+    F.ServerAck, F.RawHoldDuration, F.PickupDelay = false, 0, 60
+    F:Start()
+    F.Pickup:SetAttribute("HoldDuration_Old", 0.8)
+    table.insert(F.Objects.Prompts, F.Pickup)
+    F:Unload()
+    F:Settle()
+    local State = F.Controller.Active
+    local Worker = assert(State.Worker)
+    assert(F.Controller.Closing and F.PickupStarts == 1 and F.PickupCalls == 0 and F.Pickup.HoldDuration == 0)
+    local Replacement = {}
+    F.GameGlobals.Abysall, F.Environment.Abysall = Replacement, Replacement
+    F.Lock.HoldDuration, F.Lock.Enabled, F.Lock.Holding = 0.6, false, true
+    F.Pickup.HoldDuration, F.Pickup.Enabled, F.Pickup.Holding = 0.7, false, true
+    local Before, LockEnds, PickupEnds = table.clone(Calls), F.Lock.HoldsEnded, F.Pickup.HoldsEnded
+    F:Settle()
+    assertSupersededCleanup(F, State, Worker, Calls, Before)
+    assert(F.Lock.HoldDuration == 0.6 and not F.Lock.Enabled and F.Lock.Holding
+        and F.Pickup.HoldDuration == 0.7 and not F.Pickup.Enabled and F.Pickup.Holding,
+        "Old pickup cleanup overwrote newer prompt settings")
+    assert(F.Lock.HoldsEnded == LockEnds and F.Pickup.HoldsEnded == PickupEnds,
+        "Old pickup cleanup released a newer owner's hold")
+    F:Advance(100)
+    assertSupersededCleanup(F, State, Worker, Calls, Before)
+    assert(F.PickupCalls == 0 and F.Scheduler:Pending() == 0 and F.Lock.HoldDuration == 0.6
+        and F.Pickup.HoldDuration == 0.7 and not F.Pickup.Enabled)
+end)
+
+check("Main normal supersession preserves newer lock settings without closing first", function()
+    local F = mainFixture()
+    local Calls = watchMainCallbacks(F)
+    F.ServerAck, F.RawHoldDuration, F.LockDelay = false, 0, 60
+    F:Start()
+    local State = F.Controller.Active
+    local Worker = assert(State.Worker)
+    assert(not F.Controller.Closing and F.Lock.HoldDuration == 0 and F.Lock.Triggered:Count() == 1)
+    local Replacement = {}
+    F.GameGlobals.Abysall, F.Environment.Abysall = Replacement, Replacement
+    F.Lock.HoldDuration, F.Lock.Enabled, F.Lock.Holding = 0.6, false, true
+    local Before, LockEnds = table.clone(Calls), F.Lock.HoldsEnded
+    -- Step's invalid-context path cancels before Heartbeat calls Destroy(true),
+    -- exercising finish.Changed while the old controller has not begun Closing.
+    F.Controller:Step()
+    assert(not F.Controller.Closing and not F.Controller:IsBusy())
+    F:Settle()
+    assertSupersededCleanup(F, State, Worker, Calls, Before)
+    assert(F.Lock.HoldDuration == 0.6 and not F.Lock.Enabled and F.Lock.Holding and F.Lock.HoldsEnded == LockEnds,
+        "Normal supersession restored the old native prompt settings")
+    F:Advance(100)
+    assertSupersededCleanup(F, State, Worker, Calls, Before)
+    assert(F.DropCalls == 0 and F.PickupStarts == 0 and F.LockReturns == 0 and F.Scheduler:Pending() == 0
+        and F.Lock.HoldDuration == 0.6 and not F.Lock.Enabled)
+end)
+
+for _, Phase in ipairs({ "pending drop", "blocked pickup", "missing inventory" }) do
+    check("Main closing timeout bounds " .. Phase .. " and disconnects its heartbeat", function()
+        local F = mainFixture()
+        F.ServerAck, F.RawHoldDuration = false, 0
+        if Phase == "pending drop" then F.OnDrop = function() end
+        elseif Phase == "blocked pickup" then F.PickupDelay = 60
+        else F.RecoverOnPickup = false end
+        F:Start()
+        if Phase ~= "pending drop" then
+            F.Pickup:SetAttribute("HoldDuration_Old", 0.8)
+            table.insert(F.Objects.Prompts, F.Pickup)
+            F:Confirm()
+            F:Settle()
+        end
+        F:Advance(2.5)
+        local State, Deadline = F.Controller.Active, F.Controller.Active.Deadline
+        F:Unload()
+        F.GameGlobals.Abysall = nil
+        F:Settle()
+        local Refreshes, Notices = F.RefreshCalls, #F.Notifications
+        assert(F.Controller.Closing and F.Controller:IsBusy() and F.Heartbeat:Count() == 1)
+        assert(State.Deadline == Deadline and not F:Begin(), "Closing extended its deadline or accepted new use")
+        F:Advance(0.49)
+        assert(F.Controller:IsBusy(), "Closing recovery ended before its existing deadline")
+        F:Advance(0.02)
+        F:AssertIdle()
+        assert(F.Controller.Destroyed and F.Heartbeat:Count() == 0)
+        assert(F.RefreshCalls == Refreshes and #F.Notifications == Notices and F.Lock.HoldDuration == 0.8)
+        local Result = F:AssertResult(true, Phase ~= "pending drop", Phase == "pending drop", false)
+        assert(Result.Message ~= nil, "Recovery timeout lost its failure outcome")
+        if Phase == "pending drop" then
+            assert(F.PickupStarts == 0)
+            F:AssertPreserved()
+        else
+            assert(F.PickupStarts == 1 and F.Pickup.HoldDuration == 0.8)
+            assert(F.PickupCalls == (Phase == "blocked pickup" and 0 or 1))
+        end
+        F:Advance(100)
+        assert(F.Scheduler:Pending() == 0 and F.Lock.HoldDuration == 0.8)
+        F:AssertSingleDispatch()
+    end)
+end
+
+check("disabled toggle and empty selection keep active locks and dropped pickups gated", function()
+    local F = pendingFixture()
+    F.RecoverOnPickup = false
+    F:Start()
     F:SetToggle("InfiniteItemsToggle", false)
     F:Settle()
     F:Select({})
@@ -1219,19 +1969,18 @@ check("disabled toggle and empty selection keep locks/pickups gated during recov
     F.HoldBegan:Fire(F.Lock)
     F.HoldBegan:Fire(F.Pickup)
     F:Settle()
-    assert(F.LockCalls == 1 and F.PickupCalls == 1, "Disabled feature bypassed an active sequence")
+    assert(F.LockStarts == 1 and F.PickupStarts == 1, "Disabled feature bypassed active recovery")
     F:Recover()
     F:Settle()
-    assert(F.Lock.HoldDuration == 0, "Finished recovery retained the temporary hold guard")
+    assert(F.Lock.HoldDuration == 0)
     F:AssertIdle()
 end)
 
-check("repeated disable/selection changes preserve an already pending pickup worker", function()
+check("repeated settings changes preserve an already pending pickup worker", function()
     local F = fixture()
     F.PickupDelay = 0.6
-    F.OnLock = function() F.LockHost:SetAttribute("Locked", false) end
-    F:Begin()
-    F:Settle()
+    F:Start()
+    F:Advance(0.2)
     assert(F.PickupStarts == 1 and F.PickupCalls == 0)
     local Cancelled = F.Scheduler.CancelCount
     F:SetToggle("InfiniteItemsToggle", false)
@@ -1239,65 +1988,60 @@ check("repeated disable/selection changes preserve an already pending pickup wor
     F.Controller:Cancel(true)
     assert(F.Scheduler.CancelCount == Cancelled and F.Lock.HoldDuration == 0.15)
     F:Advance(0.61)
-    assert(F.PickupStarts == 1 and F.PickupCalls == 1 and F.LockCalls == 1)
-    F:AssertIdle()
+    F:AssertSuccess()
 end)
 
 for _, Invalid in ipairs({ "session", "character", "root", "humanoid" }) do
-    check("stale " .. Invalid .. " cancels without dispatching into a replacement context", function()
-        local F = fixture()
-        F.OnDrop = function() end
-        F:Begin()
-        if Invalid == "session" then F.Current = false
-        elseif Invalid == "character" then F.Player.Character = nil
-        elseif Invalid == "humanoid" then F:Node("Humanoid", "Humanoid", F.Character).Health = 0
-        else F.Root.Parent = nil end
-        F:Settle()
-        F.Tool.Parent = nil
-        F.DropModel, F.Pickup = F:MakeDrop()
-        F:Advance(10)
-        assert(F.LockCalls == 0 and F.PickupCalls == 0)
-        F:AssertIdle()
-    end)
+    for _, Stage in ipairs({ "before native use", "after Triggered" }) do
+        check("stale " .. Invalid .. " " .. Stage .. " prevents work in replacement context", function()
+            local F = pendingFixture()
+            if Stage == "after Triggered" then F.OnDrop = function() end end
+            assert(F:Begin())
+            if Stage == "after Triggered" then F:Settle() end
+            local Calls = F.LockStarts
+            if Invalid == "session" then F.Current = false
+            elseif Invalid == "character" then F.Player.Character = F:Node("Model", "NewCharacter", F.World)
+            elseif Invalid == "humanoid" then F:Node("Humanoid", "Humanoid", F.Character).Health = 0
+            else F.Root.Parent = nil end
+            F:Settle()
+            F.Tool.Parent = nil
+            F.DropModel, F.Pickup = F:MakeDrop()
+            F:EmitTrigger(F.Player)
+            F:Advance(100)
+            assert(F.LockStarts == Calls and F.PickupStarts == 0)
+            F:AssertIdle()
+            assert(F.Lock.Triggered:Count() == 0 and F.Scheduler:Pending() == 0)
+        end)
+    end
 end
 
-check("replay guard is per prompt and automation cannot pick up during lock use", function()
-    local F = fixture()
+check("replay guard is per prompt and automation cannot pick up during native unlock", function()
+    local F = pendingFixture()
     local OtherLock = F:Node("ProximityPrompt", "UnlockPrompt", F.LockHost)
     local Ordinary = F:Node("ProximityPrompt", "ActivateEventPrompt", F:Node("Part", "Lever", F.World))
     F.OnLock = function()
         assert(F.Controller:IsReplaying(F.Lock) and not F.Controller:IsReplaying(OtherLock))
         assert(not F.Functions.TryInfinitePrompt(F.Lock, true), "Native lock hold was intercepted recursively")
-        assert(F.Functions.TryInfinitePrompt(F.Lock), "Automation replayed the same active lock")
-        assert(F.Functions.TryInfinitePrompt(OtherLock), "A second lock bypassed the per-instance guard")
+        assert(F.Functions.TryInfinitePrompt(F.Lock) and F.Functions.TryInfinitePrompt(OtherLock))
         assert(not F.Functions.TryInfinitePrompt(Ordinary))
         F.Functions.FirePrompt(F.Pickup)
         F.Functions.ForceFirePrompt(F.Pickup)
-        assert(F.PickupCalls == 0, "Scripted pickup bypassed the active sequence")
+        assert(F.PickupCalls == 0)
     end
-    F:Begin()
-    F:Settle()
+    F:Start()
     F.Functions.TriggerPrompt(F.Pickup)
-    assert(F.PickupCalls == 0 and F.LockCalls == 1)
-    F.LockHost:SetAttribute("Locked", false)
-    F:Settle()
-    F:AssertIdle()
+    assert(F.PickupCalls == 0 and F.LockStarts == 1)
+    complete(F)
 end)
 
 for _, Route in ipairs({ "FirePrompt", "ForceFirePrompt", "TriggerPrompt" }) do
-    check("scripted/auto " .. Route .. " uses the controller before native dispatch", function()
+    check("scripted/auto " .. Route .. " starts equipped native use through the controller", function()
         local F = fixture()
-        F.OnDrop = function() end
         F.Functions[Route](F.Lock)
         F:Settle()
-        assert(F.DropCalls == 1 and F.LockCalls == 0 and F.Controller:IsBusy())
-        F.Tool.Parent = nil
-        F.DropModel, F.Pickup = F:MakeDrop()
-        F:Settle()
-        assert(F.LockCalls == 1 and F.Consumed == 0)
-        F.LockHost:SetAttribute("Locked", false)
-        F:Settle()
-        F:AssertIdle()
+        assert(F.LockStarts == 1 and F.DropCalls == 1 and F.PickupStarts == 0)
+        F:Advance(0.2)
+        F:AssertSuccess()
     end)
 end
 
@@ -1306,29 +2050,32 @@ check("failed preparation never falls through to ordinary one-use consumption", 
     F.Remote = nil
     F.Functions.FirePrompt(F.Lock)
     F:Settle()
-    assert(F.DropCalls == 0 and F.LockCalls == 0 and #F.Notifications > 0)
+    assert(F.DropCalls == 0 and F.LockStarts == 0 and #F.Notifications > 0)
     F:AssertIdle()
+    F:AssertPreserved()
 end)
 
 check("visible menu during controller initialization cannot consume a selected item", function()
     local F = fixture()
     local Controller = F.Functions.InfiniteItems
     F.Functions.InfiniteItems = nil
-    F.Environment.Character = nil -- Game character setup may still be queued.
+    F.Environment.Character = nil
     F.Functions.FirePrompt(F.Lock)
     F.HoldBegan:Fire(F.Lock)
-    assert(F.LockCalls == 0 and F.Consumed == 0 and #F.Notifications > 0)
+    assert(F.LockStarts == 0 and F.Consumed == 0 and #F.Notifications > 0)
     local GateOffset = assert(Main:find("Functions.TryInfinitePrompt = function(", 1, true))
     assert(GateOffset < assert(Main:find("Functions.InfiniteItems = Abysall.RunModule", 1, true)))
     F.Functions.InfiniteItems = Controller
     F:Unload()
 end)
 
-check("unselected locks and ordinary prompts retain native dispatch and return values", function()
+check("unselected locks and ordinary prompts preserve native behavior and return values", function()
     local F = fixture()
     F:Select({ Lockpicks = false })
     F.Functions.FirePrompt(F.Lock)
-    assert(F.DropCalls == 0 and F.LockCalls == 1 and F.Consumed == 1)
+    assert(F.DropCalls == 0 and F.LockCalls == 1 and F.Consumed == 0)
+    F:Advance(0.2)
+    assert(F.Consumed == 1, "Unselected native use no longer follows delayed server consumption")
     local Prompt = F:Node("ProximityPrompt", "ActivateEventPrompt", F:Node("Part", "Lever", F.World))
     local Result = table.pack(F.Functions.ForceFirePrompt(Prompt, "argument", nil, "tail"))
     assert(Result.n == 5 and Result[1] == "raw-result" and Result[2] == nil
@@ -1336,19 +2083,47 @@ check("unselected locks and ordinary prompts retain native dispatch and return v
     assert(F.OtherCalls == 1 and not F.Controller:IsBusy())
 end)
 
-check("manual take-over is the first executable line and normal animation remains", function()
+check("manual takeover is first executable line and normal animation remains", function()
     local Body = Manual:sub(assert(Manual:find("function(Object)", 1, true)) + #"function(Object)")
     Body = Body:gsub("%-%-[^\n]*", "")
-    assert(Body:match("^%s*if Functions%.TryInfinitePrompt and Functions%.TryInfinitePrompt%(Object, true%) then return end"),
-        "Manual take-over must precede every other prompt/item check")
+    assert(Body:match("^%s*if Functions%.TryInfinitePrompt and Functions%.TryInfinitePrompt%(Object, true%) then return end"))
     local F = fixture()
     local Calls = 0
     F.Functions.TryInfinitePrompt = function() Calls += 1; return true end
-    F.HoldBegan:Fire(setmetatable({}, { __index = function() error("Read prompt before take-over") end }))
+    F.HoldBegan:Fire(setmetatable({}, { __index = function() error("Read prompt before takeover") end }))
     assert(Calls == 1 and F.AnimationCalls == 0)
     F.Functions.TryInfinitePrompt = function() return false end
     F.HoldBegan:Fire(F.Lock)
-    assert(F.AnimationCalls > 0, "Manual animation callback was removed")
+    assert(F.AnimationCalls > 0)
+end)
+
+check("native zero-hold rewrites restore the selected guard on success and failure", function()
+    for _, Throws in ipairs({ false, true }) do
+        local F = fixture()
+        F.RawHoldDuration, F.LockThrows = 0, Throws
+        F:Start()
+        assert(F.Lock.HoldDuration == 0.15)
+        if not Throws then
+            F:Advance(0.2)
+            assert(F.Pickup.HoldDuration == 0.8)
+            F:AssertSuccess()
+        else F:AssertIdle(); F:AssertPreserved() end
+    end
+end)
+
+check("cancelling a blocked zero-hold worker restores current settings and unload originals", function()
+    local F = pendingFixture()
+    F.RawHoldDuration, F.LockDelay = 0, 60
+    F:Start()
+    assert(F.Lock.HoldDuration == 0)
+    F:SetToggle("InstantPrompts", false)
+    F:SetToggle("InfiniteItemsToggle", false)
+    F:Settle()
+    assert(F.Lock.HoldDuration == 0.8)
+    F:AssertIdle()
+    F:Unload()
+    F:Advance(100)
+    assert(F.Lock.HoldDuration == 0.8 and F.LockCalls == 0 and F.DropCalls == 0 and F.Consumed == 0)
 end)
 
 check("Instant Prompts hold guard applies only to selected possible locks", function()
@@ -1373,7 +2148,7 @@ check("Instant Prompts hold guard applies only to selected possible locks", func
                         local Expected = Instant and 0 or Original
                         if Prompt == F.Lock and Selected and Enabled then Expected = math.max(Expected, 0.15) end
                         assert(Prompt.HoldDuration == Expected, "Incorrect hold for " .. Prompt.Name)
-                        assert(Prompt:GetAttribute("HoldDuration_Old") == Original, "Original hold was overwritten")
+                        assert(Prompt:GetAttribute("HoldDuration_Old") == Original)
                     end
                 end
             end
@@ -1384,11 +2159,11 @@ check("Instant Prompts hold guard applies only to selected possible locks", func
         Rift:SetAttribute("HoldDuration_Old", 0.8)
         Rift.HoldDuration = 0.7
         F.Functions.ApplyPromptHold(Rift)
-        assert(Rift.HoldDuration == 0.7, "Rift hold was changed")
+        assert(Rift.HoldDuration == 0.7)
     end
 end)
 
-check("selection/toggle refresh and unload restore saved prompt holds", function()
+check("selection, toggle refresh and completed unload restore saved prompt holds", function()
     local F = fixture()
     local Ordinary = F:Node("ProximityPrompt", "ActivateEventPrompt", F:Node("Part", "Lever", F.World))
     Ordinary:SetAttribute("HoldDuration_Old", 0)

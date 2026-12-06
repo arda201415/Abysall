@@ -1,10 +1,15 @@
--- Luau | InfiniteItems.luau | Abysall DOORS | ordered drop/use/recovery lifecycle.
+-- Luau | InfiniteItems.luau | Abysall DOORS | equipped use, drop and recovery.
 -- Native fireproximityprompt is supplied by the loader; it may yield or throw.
 return function(Context)
     local Controller = { Active = nil, Replaying = nil, Destroyed = false }
     local Clock = Context.Clock or os.clock
     local Tasks = Context.Task or task
     local Stepping = false
+
+    local function ownsPrompts()
+        if Context.CanRecover then return Context.CanRecover() end
+        return Context.IsCurrent()
+    end
 
     local function position(Object)
         if Object:IsA("BasePart") then return Object.Position end
@@ -115,7 +120,9 @@ return function(Context)
 
     local function current(State)
         local Humanoid = State.Character:FindFirstChildOfClass("Humanoid")
-        return not Controller.Destroyed and Context.IsCurrent()
+        local Owned = Context.IsCurrent()
+        if Controller.Closing and Context.CanRecover then Owned = Context.CanRecover() end
+        return not Controller.Destroyed and Owned
             and Context.Player.Character == State.Character and State.Character.Parent ~= nil
             and State.Root.Parent == State.Character
             and (not Humanoid or Humanoid.Health > 0)
@@ -129,11 +136,11 @@ return function(Context)
                     and not State.Inventory[Tool]
                     and (Tool == State.Tool or State.ID == nil or Tool:GetAttribute("ID") == nil
                         or sameID(Tool:GetAttribute("ID"), State.ID)) then
-                    return true
+                    return Tool
                 end
             end
         end
-        return false
+        return nil
     end
 
     local function resolved(State)
@@ -149,7 +156,7 @@ return function(Context)
     local function restoreWorkerPrompt(State)
         local Prompt, Duration = State.WorkerPrompt, State.WorkerHold
         State.WorkerPrompt, State.WorkerHold = nil, nil
-        if Prompt then
+        if Prompt and ownsPrompts() then
             pcall(function()
                 Prompt.HoldDuration = Duration
                 if Context.RestorePrompt then Context.RestorePrompt(Prompt) end
@@ -157,84 +164,140 @@ return function(Context)
         end
     end
 
-    local function stopWorker(State)
-        local Worker = State.Worker
-        State.Worker = nil
-        if Worker and Worker ~= coroutine.running() then pcall(Tasks.cancel, Worker) end
+    local finish
+    local function clearWorker(State, Worker)
+        local Prompt = State.WorkerPrompt
+        State.Worker, State.WorkerToken, State.StoppingWorker = nil, nil, nil
+        if Worker and Prompt and ownsPrompts() then
+            -- End a cancelled native hold while disabled so releasing it cannot
+            -- start another interaction against the recovered item.
+            pcall(function()
+                local Enabled = Prompt.Enabled
+                Prompt.Enabled = false
+                Prompt:InputHoldEnd()
+                Prompt.Enabled = Enabled
+            end)
+        end
         restoreWorkerPrompt(State)
     end
 
-    local function finish(State, Message)
-        if Controller.Active ~= State then return end
-        Controller.Active, Controller.Replaying = nil, nil
-        stopWorker(State)
-        if State.Connection then State.Connection:Disconnect() end
-        if State.RestoreEnabled then
-            pcall(function() State.Prompt.Enabled = State.Enabled end)
+    local function stopWorker(State)
+        local Worker = State.Worker
+        if Worker and Worker == coroutine.running() then
+            -- A synchronous Triggered/drop callback can cancel its own use
+            -- worker. Keep ownership until a separate task can actually stop it;
+            -- clearing the slot here would let pickup run while native use lives.
+            State.WorkerToken = nil
+            if State.StoppingWorker ~= Worker then
+                State.StoppingWorker = Worker
+                Tasks.defer(function()
+                    if State.Worker ~= Worker or State.StoppingWorker ~= Worker then return end
+                    pcall(Tasks.cancel, Worker)
+                    clearWorker(State, Worker)
+                    if Controller.Active == State then
+                        if State.FinishRequested then finish(State, State.FinishMessage)
+                        else Controller:Step() end
+                    end
+                end)
+            end
+            return false
         end
-        if State.Pickup then
+        if Worker then pcall(Tasks.cancel, Worker) end
+        clearWorker(State, Worker)
+        return true
+    end
+
+    finish = function(State, Message)
+        if Controller.Active ~= State then return end
+        State.Cancelled = true
+        State.FinishRequested, State.FinishMessage = true, Message
+        if not stopWorker(State) then return end
+        Controller.Active, Controller.Replaying = nil, nil
+        if State.Connection then State.Connection:Disconnect() end
+        if State.UseConnection then State.UseConnection:Disconnect() end
+        if State.Pickup and ownsPrompts() then
             pcall(function() State.Pickup.Enabled = State.PickupEnabled end)
         end
-        if Context.Changed then pcall(Context.Changed) end
+        local Returned = recovered(State)
+        if not Message and State.UseRequested and not Returned then
+            Message = "Infinite Items: item was not retained after use; preservation was not confirmed."
+        end
+        local DurabilityChanged = false
+        if not Message and Returned and type(State.Durability) == "number" then
+            local Remaining = Returned:GetAttribute("Durability")
+            if type(Remaining) == "number" and Remaining ~= State.Durability then
+                DurabilityChanged = true
+                Message = "Infinite Items: item durability changed during use; preservation was not confirmed."
+            end
+        end
+        Controller.LastResult = {
+            Item = State.Name, UseTriggered = State.UseTriggered == true,
+            UseCompleted = State.UseCompleted == true,
+            UnlockObserved = resolved(State), ItemRecovered = Returned ~= nil, Message = Message,
+            PreservationObserved = State.UseTriggered == true and State.UseCompleted == true and resolved(State)
+                and Returned ~= nil and not DurabilityChanged and Message == nil,
+        }
+        if Context.Changed and not Controller.Closing and ownsPrompts() then pcall(Context.Changed) end
         if Message and current(State) then Context.Notify(Message) end
+        if Controller.Closing then
+            Controller.Destroyed = true
+            Controller.Connection:Disconnect()
+        end
     end
 
     local function dispatch(State, Prompt, Completed)
         -- Native prompt functions can yield indefinitely. Keep the heartbeat and
         -- cancellation path live, and cancel the worker before any later pickup.
+        local Token = {}
+        State.WorkerToken = Token
         State.WorkerPrompt, State.WorkerHold = Prompt, Prompt.HoldDuration
         State.Worker = Tasks.defer(function()
-            if Controller.Active ~= State or not current(State) then return end
+            if Controller.Active ~= State or State.WorkerToken ~= Token then return end
+            if not current(State) then Controller:Cancel(false); return end
             if Clock() >= State.Deadline then Controller:Step(); return end
             if Prompt == State.Prompt then
                 if State.Cancelling or not Context.Enabled() then Controller:Cancel(true); return end
-                -- Replication or a manual pickup may change ownership between
-                -- scheduling this worker and actually entering the native call.
+                -- Game callbacks can require the equipped Tool. Start use before
+                -- dropping, never replay it after recovery.
+                if State.Tool.Parent ~= State.Character or not Prompt:IsDescendantOf(Context.Workspace)
+                    or not Prompt.Enabled then
+                    finish(State, "Infinite Items: equipped item or lock changed before use; interaction cancelled.")
+                    return
+                end
+                State.UseRequested = true
+            else
                 if recovered(State) then
-                    finish(State, "Infinite Items: item returned before lock dispatch; interaction cancelled.")
+                    finish(State, State.Warning)
                     return
                 end
                 local Candidate, Details, Count = matchingDrop(State)
-                if stillOwned(State) then
-                    finish(State, "Infinite Items: item returned before lock dispatch; interaction cancelled.")
-                    return
-                end
-                if Details and (Count ~= 1 or Candidate ~= State.Drop) then
-                    finish(State, "Infinite Items: matching drops changed before lock dispatch; interaction cancelled.")
-                    return
-                end
-                if not Details or Details.Item ~= State.DropItem or Details.Prompt ~= State.Pickup
-                    or not State.Prompt:IsDescendantOf(Context.Workspace) then
-                    State.Worker = nil
+                if Count ~= 1 or Candidate ~= State.Drop or not Details
+                    or Details.Item ~= State.DropItem or Details.Prompt ~= Prompt
+                    or not Prompt:IsDescendantOf(State.Drop) then
+                    State.Worker, State.WorkerToken = nil, nil
                     restoreWorkerPrompt(State)
-                    State.Phase, State.Deadline = "recovering", Clock() + 3
-                    State.Warning = "Infinite Items: drop or lock disappeared before dispatch; recovery only."
+                    State.RecoveryFailed = true
                     Controller:Step()
                     return
                 end
-            elseif not Prompt.Parent or not State.Drop or State.Drop.Parent ~= State.Drops
-                or not Prompt:IsDescendantOf(State.Drop) then
-                State.Worker = nil
-                restoreWorkerPrompt(State)
-                State.RecoveryFailed = true
-                Controller:Step()
-                return
             end
             Controller.Replaying = Prompt
-            local Ok = pcall(Context.FirePrompt, Prompt)
-            if Controller.Active ~= State then return end
-            State.Worker, Controller.Replaying = nil, nil
+            local Result = table.pack(pcall(Context.FirePrompt, Prompt))
+            if Controller.Active ~= State or State.WorkerToken ~= Token then return end
+            State.Worker, State.WorkerToken, Controller.Replaying = nil, nil, nil
             restoreWorkerPrompt(State)
-            Completed(Ok)
+            Completed(Result[1] and Result[2] ~= false)
             Controller:Step()
         end)
     end
 
     local function pickup(State)
-        if State.PickupSent or not State.Pickup or not State.Pickup.Parent or not current(State) then return end
+        if State.PickupSent or State.Worker or not State.Pickup or not State.Pickup.Parent
+            or not current(State) then return end
         State.PickupSent = true
         State.Pickup.Enabled = State.PickupEnabled
-        -- Never replay the lock after this call: a one-use tool is back in inventory.
+        -- There is exactly one use attempt, before the drop. Recovery cannot
+        -- queue another use against the returned one-use item.
         dispatch(State, State.Pickup, function(Ok)
             if not Ok then State.RecoveryFailed = true end
         end)
@@ -248,10 +311,11 @@ return function(Context)
             State.Cancelling = true
             return -- Keep an already pending recovery alive when settings change twice.
         end
+        State.Cancelled = true
         stopWorker(State)
         self.Replaying = nil
-        pcall(function() State.Prompt:InputHoldEnd() end)
-        if Recover and current(State) then
+        if ownsPrompts() then pcall(function() State.Prompt:InputHoldEnd() end) end
+        if Recover and State.DropRequested and current(State) then
             State.Cancelling = true
             if State.Pickup then
                 State.Phase, State.Deadline = "recovering", Clock() + 3
@@ -272,22 +336,61 @@ return function(Context)
         return self.Replaying == Prompt
     end
 
+    local function requestDrop(State)
+        if Controller.Active ~= State or State.Cancelled or State.Phase ~= "starting"
+            or State.UseTriggered or not State.UseRequested then return end
+        if not current(State) or not Context.Enabled() then Controller:Cancel(true); return end
+        State.UseTriggered = true
+        if State.UseConnection then State.UseConnection:Disconnect(); State.UseConnection = nil end
+        -- Some game versions consume the tool synchronously in their own
+        -- Triggered callback. A missing tool here cannot be preserved by a drop.
+        if State.Tool.Parent ~= State.Character then
+            finish(State, "Infinite Items: game removed or unequipped the item before drop; preservation was not confirmed.")
+            return
+        end
+        State.Phase, State.Deadline = "dropping", Clock() + 3
+        for _, Existing in ipairs(State.Drops:GetChildren()) do State.Existing[Existing] = true end
+        State.DropRequested = true
+        local Ok = pcall(function()
+            -- The Main gate blocks repeat input while busy. Leave Enabled alone
+            -- so other game Triggered callbacks can finish the original use.
+            State.Connection = State.Drops.ChildAdded:Connect(function(Object)
+                if Controller.Active == State and not State.Existing[Object] then
+                    State.Candidates[Object] = true
+                    Controller:Step()
+                end
+            end)
+            State.Remote:FireServer(State.Tool)
+        end)
+        if not Ok then
+            State.Warning = "Infinite Items: drop failed after use; item preservation was not confirmed."
+            -- Retain the listener/deadline if the request may already have been
+            -- sent before a local wrapper failed. No second use or drop is sent.
+            Controller:Cancel(true)
+        end
+        Controller:Step()
+    end
+
     function Controller:Begin(Tool, Prompt)
-        if self.Destroyed or not Context.IsCurrent() or not Context.Enabled() then return false end
+        if self.Destroyed or self.Closing or not Context.IsCurrent() or not Context.Enabled() then return false end
         if self.Active then return true end
         local Character = Context.Player.Character
         local Root = Character and Character:FindFirstChild("HumanoidRootPart")
         local Drops = Context.Workspace:FindFirstChild("Drops")
         local Remote = Context.GetDropRemote()
-        if not Character or not Root or not Root:IsA("BasePart") or Tool.Parent ~= Character
+        if not Character or not Root or not Root:IsA("BasePart") or not Tool or not Tool:IsA("Tool")
+            or Tool.Parent ~= Character or not Prompt or not Prompt:IsA("ProximityPrompt")
             or not Prompt.Parent or not Prompt.Enabled or not Drops or not Remote then
             Context.Notify("Infinite Items: drop/use preparation unavailable; interaction was not sent.")
             return false
         end
+        self.LastResult = nil
         local State = {
-            Character = Character, Root = Root, Tool = Tool, Prompt = Prompt, Drops = Drops,
-            Name = Tool.Name, ID = Tool:GetAttribute("ID"), Enabled = Prompt.Enabled, RestoreEnabled = true,
-            Phase = "dropping", Deadline = Clock() + 3, Inventory = {}, Existing = {}, Candidates = {}, Locks = {},
+            Character = Character, Root = Root, Tool = Tool, Prompt = Prompt, Drops = Drops, Remote = Remote,
+            Name = Tool.Name, ID = Tool:GetAttribute("ID"),
+            Durability = Tool:GetAttribute("Durability"),
+            Phase = "starting", Deadline = Clock() + math.max(3, Prompt.HoldDuration + 1),
+            Inventory = {}, Existing = {}, Candidates = {}, Locks = {},
         }
         -- Only the requested tool may count as returned; existing identical tools do not.
         local Backpack = Context.Player:FindFirstChildOfClass("Backpack")
@@ -296,7 +399,6 @@ return function(Context)
                 if Existing ~= Tool then State.Inventory[Existing] = true end
             end
         end
-        for _, Existing in ipairs(Drops:GetChildren()) do State.Existing[Existing] = true end
         local Ancestor = Prompt.Parent
         for _ = 1, 4 do
             if not Ancestor or Ancestor == Context.Workspace then break end
@@ -307,20 +409,21 @@ return function(Context)
         if Context.Changed then pcall(Context.Changed) end
         local Ok = pcall(function()
             Prompt:InputHoldEnd()
-            Prompt.Enabled = false
-            -- Subscribe BEFORE requesting the drop. A fast server must not beat the listener.
-            State.Connection = Drops.ChildAdded:Connect(function(Object)
-                -- Name, ID, Handle and ModulePrompt can replicate after the root.
-                -- Keep new roots even when their first visible name is a wrapper.
-                if not State.Existing[Object] then
-                    State.Candidates[Object] = true
-                    self:Step()
+            -- Observe this exact prompt, not a global timer or another player's
+            -- interaction. The original game callback sees the tool equipped.
+            State.UseConnection = Prompt.Triggered:Connect(function(Player)
+                if Player == Context.Player then requestDrop(State) end
+            end)
+            dispatch(State, Prompt, function(Fired)
+                State.UseCompleted = true
+                if not Fired then
+                    State.Warning = "Infinite Items: unlock input failed; preservation was not confirmed."
+                    if State.DropRequested then self:Cancel(true) else finish(State, State.Warning) end
                 end
             end)
-            Remote:FireServer(Tool)
         end)
         if not Ok then
-            finish(State, "Infinite Items: drop failed; the lock was not replayed.")
+            finish(State, "Infinite Items: could not prepare the unlock input; no drop was requested.")
             return false
         end
         self:Step()
@@ -331,10 +434,19 @@ return function(Context)
         if Stepping then return end
         local State = self.Active
         if not State then return end
+        if State.FinishRequested then finish(State, State.FinishMessage); return end
         if not current(State) then self:Cancel(false); return end
         if not Context.Enabled() and not State.Cancelling then self:Cancel(true); return end
         Stepping = true
         local Ok, Err = pcall(function()
+            if State.Phase == "starting" then
+                if resolved(State) and State.UseCompleted then
+                    finish(State)
+                elseif Clock() >= State.Deadline then
+                    finish(State, "Infinite Items: unlock prompt did not trigger while equipped; no drop was requested.")
+                end
+                return
+            end
             if State.Phase == "dropping" then
                 local Candidate, Details, Count, Reasons, Observed = matchingDrop(State)
                 -- ChildAdded can precede the model's parts, pickup prompt and tool removal.
@@ -345,24 +457,16 @@ return function(Context)
                     State.Drop, State.DropItem, State.Pickup = Candidate, Details.Item, Pickup
                     State.PickupEnabled = Pickup.Enabled
                     Pickup.Enabled = false
-                    if State.Cancelling or not State.Prompt:IsDescendantOf(Context.Workspace) then
+                    if State.Cancelling then
                         State.Phase, State.Deadline = "recovering", Clock() + 3
                         pickup(State)
                         return
                     end
-                    State.Phase, State.Deadline = "using", Clock() + 3
-                    State.Prompt.Enabled = State.Enabled
-                    State.RestoreEnabled = false
-                    dispatch(State, State.Prompt, function(Fired)
-                        if not Fired then
-                            State.Warning = "Infinite Items: lock interaction failed; recovering the dropped item."
-                            State.Phase, State.Deadline = "recovering", Clock() + 3
-                        end
-                    end)
+                    State.Phase, State.Deadline = "confirming", Clock() + 3
                 elseif Clock() >= State.Deadline then
                     local Reason
                     if StillOwned then
-                        Reason = "item is still in inventory; drop was not accepted"
+                        Reason = "item is still in inventory; drop was not observed"
                     elseif Count > 1 then
                         Reason = "multiple matching new drops"
                     elseif Observed == 0 then
@@ -373,26 +477,24 @@ return function(Context)
                         table.sort(List)
                         Reason = table.concat(List, "; ")
                     end
-                    finish(State, "Infinite Items: drop not confirmed (" .. Reason .. "); lock interaction cancelled.")
+                    finish(State, "Infinite Items: drop not confirmed (" .. Reason .. "); no further use was sent.")
                     return
                 end
             end
             if self.Active ~= State then return end
-            if State.Phase == "using" then
+            if State.Phase == "confirming" then
                 if recovered(State) then
                     pcall(function() State.Prompt:InputHoldEnd() end)
-                    finish(State, "Infinite Items: item was picked up before lock confirmation; sequence stopped.")
+                    finish(State, "Infinite Items: item returned before unlock confirmation; no further use was sent.")
                     return
                 end
-                if resolved(State) then
-                    stopWorker(State)
-                    self.Replaying = nil
+                if resolved(State) and State.UseCompleted then
                     State.Phase, State.Deadline = "recovering", Clock() + 3
                 elseif Clock() >= State.Deadline then
                     stopWorker(State)
                     self.Replaying = nil
                     pcall(function() State.Prompt:InputHoldEnd() end)
-                    State.Warning = "Infinite Items: server did not confirm the lock; recovering the item without retrying."
+                    State.Warning = "Infinite Items: unlock was not observed after equipped use; recovering the item without another use."
                     State.Phase, State.Deadline = "recovering", Clock() + 3
                 end
             end
@@ -417,14 +519,24 @@ return function(Context)
     end
 
     Controller.Connection = Context.RunService.Heartbeat:Connect(function()
-        if not Context.IsCurrent() then Controller:Destroy(); return end
+        if not Context.IsCurrent() then
+            if not Controller.Closing or not Context.CanRecover or not Context.CanRecover() then
+                Controller:Destroy(true)
+                return
+            end
+        end
         Controller:Step()
     end)
-    function Controller:Destroy()
+    function Controller:Destroy(Immediate)
         if self.Destroyed then return end
-        self.Destroyed = true
-        self:Cancel(false)
-        self.Connection:Disconnect()
+        -- Finish an accepted drop as recovery-only, with its existing deadline.
+        -- Supersession/invalid character stops it immediately instead.
+        self.Closing = true
+        self:Cancel(not Immediate)
+        if not self.Active then
+            self.Destroyed = true
+            self.Connection:Disconnect()
+        end
     end
     return Controller
 end

@@ -2606,7 +2606,7 @@ Groupboxes.Exploits_BypassRight:AddSlider("AntiTeleportSpeed", {
 Groupboxes.Exploits_BypassRight:AddDivider()
 Groupboxes.Exploits_BypassRight:AddToggle("InfiniteItemsToggle", {
 	Text = "Infinite Items", Default = false,
-	Tooltip = "Attempts drop/use/recovery for selected tools. Server item preservation is not guaranteed; Instant Prompts keeps a short guard on locks.",
+	Tooltip = "Attempts to retain selected tools during lock use. Starts use while equipped and keeps a short guard with Instant Prompts.",
 	Disabled = not Functions.CheckCompatability({"fireproximityprompt"}),
 	DisabledTooltip = Globals.IncompatibleMessage
 })
@@ -6659,14 +6659,29 @@ Functions.InfiniteItems = Abysall.RunModule(Abysall.FetchModules({
 }, "Preparing item interactions", 0.9, 0.9).InfiniteItems, "Doors/InfiniteItems")({
 	Workspace = Services.Workspace, RunService = Services.RunService, Player = LocalPlayer,
 	FirePrompt = Functions.RawFirePrompt,
-	RestorePrompt = Functions.ApplyPromptHold,
-	Changed = Functions.RefreshInfinitePromptHolds,
+	RestorePrompt = function(Prompt)
+		if Globals.InfiniteItemsUnloaded then
+			local Duration = Prompt:GetAttribute("HoldDuration_Old")
+			if type(Duration) == "number" then Prompt.HoldDuration = Duration end
+		else
+			Functions.ApplyPromptHold(Prompt)
+		end
+	end,
+	Changed = function()
+		if not Globals.InfiniteItemsUnloaded then Functions.RefreshInfinitePromptHolds() end
+	end,
 	Enabled = function()
 		return ToggleOn("InfiniteItemsToggle") and Functions.CheckCompatability({"fireproximityprompt"})
 	end,
 	IsCurrent = (function(Session) return function() return getgenv().Abysall == Session end end)(Abysall),
+	CanRecover = (function(Session) return function()
+		local Active = getgenv().Abysall
+		return Active == Session or Active == nil
+	end end)(Abysall),
 	GetDropRemote = function() return RemotesFolder and RemotesFolder:FindFirstChild("DropItem") end,
-	Notify = function(Message) Library:Notify(Message) end,
+	Notify = function(Message)
+		if not Globals.InfiniteItemsUnloaded then Library:Notify(Message) end
+	end,
 })
 
 Connections.InfiniteItemsHandler = Services.ProximityPromptService.PromptTriggered:Connect(function(Object)
