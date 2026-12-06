@@ -3,6 +3,7 @@ local function CleanupSession(Session, DestroyLoading)
         pcall(function() if Session.LoadingScreen then Session.LoadingScreen:Destroy() end end)
     end
     pcall(function() if Session.RoomProtection then Session.RoomProtection:Destroy() end end)
+    pcall(function() if Session.RoomResources then Session.RoomResources:Destroy() end end)
     local Interface = Session.Interface
     local Library = Interface and Interface.Library
     if Interface and type(Interface.Unload) == "function" then

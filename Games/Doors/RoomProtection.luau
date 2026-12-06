@@ -21,11 +21,57 @@ local Rules = {
 return function(Context)
     local Workspace, Rooms, Player = Context.Workspace, Context.Rooms, Context.Player
     local IsOn = Context.IsOn
+    local Tasks, Clock = Context.Task or task, Context.Clock or os.clock
     local Controller = { Active = true }
+    -- Signal callbacks reference their Instances, so weak keys alone cannot
+    -- release records. Every exit path below disconnects and removes them.
     local Roots = setmetatable({}, { __mode = "k" })
     local Records = setmetatable({}, { __mode = "k" })
-    local Connections, Streamed = {}, {}
-    local StreamBusy, StreamPending, Scheduled = false, false, false
+    -- An archived room may still be in Workspace and in Main's old FIFO. These
+    -- boolean weak entries do not reference keys through values/callbacks.
+    local RetiredRooms = setmetatable({}, { __mode = "k" })
+    local Connections = {}
+    local Stream, Scheduled, LastStreamKey, LastStreamAt
+
+    local function Cancel(Thread)
+        if not Thread or coroutine.status(Thread) == "dead" then return end
+        if Thread == coroutine.running() then
+            -- A native request can synchronously fire a room/unload callback.
+            -- Cancel it from outside that callback if it subsequently yields.
+            Tasks.defer(function() pcall(Tasks.cancel, Thread) end)
+        else
+            pcall(Tasks.cancel, Thread)
+        end
+    end
+
+    local function StopStream()
+        local Previous = Stream
+        Stream = nil
+        if Previous then
+            local Thread = Previous.Thread
+            table.clear(Previous)
+            Cancel(Thread)
+        end
+    end
+
+    local function RoomOf(Object)
+        local Parent = Object
+        while Parent and Parent ~= Workspace do
+            if Parent.Parent == Rooms then return Parent end
+            Parent = Parent.Parent
+        end
+        return nil
+    end
+
+    local function InWorkspace(Object)
+        if not Object then return false end
+        local Parent = Object
+        while Parent and Parent ~= Workspace do
+            if RetiredRooms[Parent] then return false end
+            Parent = Parent.Parent
+        end
+        return Parent == Workspace
+    end
 
     function Controller:IsDupeDoor(Object)
         if not Object or not Object.Parent then return false end
@@ -77,19 +123,28 @@ return function(Context)
     end
 
     local function Restore(Object, Record)
+        if Records[Object] ~= Record then return end
+        Records[Object] = nil
         for _, Connection in pairs(Record.Signals) do Connection:Disconnect() end
         if Record.Ancestry then Record.Ancestry:Disconnect() end
         for Property, Value in pairs(Record.Original) do
             pcall(function() Object[Property] = Value end)
         end
-        Records[Object] = nil
+        table.clear(Record.Signals)
+        table.clear(Record.Original)
+        Record.Ancestry, Record.Room = nil, nil
     end
 
     function Controller:Apply(Object)
-        if not self.Active or not Object.Parent then return end
+        if not self.Active or not Object then return end
+        local Record = Records[Object]
+        if not InWorkspace(Object) or (Record and Record.Room and Record.Room.Parent ~= Rooms) then
+            if Record then Restore(Object, Record) end
+            Roots[Object] = nil
+            return
+        end
         if not Object:IsA("BasePart") and not Object:IsA("ProximityPrompt") then return end
         local Desired = DesiredProperties(Object)
-        local Record = Records[Object]
         if not next(Desired) then
             if Record then Restore(Object, Record) end
             return
@@ -98,11 +153,12 @@ return function(Context)
             Record = { Original = {}, Signals = {} }
             Records[Object] = Record
             Record.Ancestry = Object.AncestryChanged:Connect(function()
-                if not self.Active then return end
-                if Object:IsDescendantOf(Workspace) then self:Apply(Object) else Restore(Object, Record) end
+                if self.Active and Records[Object] == Record then self:Apply(Object) end
             end)
         end
+        Record.Room = RoomOf(Object)
         for Property, Original in pairs(Record.Original) do
+            if not self.Active or Records[Object] ~= Record then return end
             if Desired[Property] == nil then
                 Record.Signals[Property]:Disconnect()
                 Record.Signals[Property], Record.Original[Property] = nil, nil
@@ -110,12 +166,11 @@ return function(Context)
             end
         end
         for Property, Value in pairs(Desired) do
+            if not self.Active or Records[Object] ~= Record then return end
             if Record.Original[Property] == nil then
                 Record.Original[Property] = Object[Property]
                 Record.Signals[Property] = Object:GetPropertyChangedSignal(Property):Connect(function()
-                    if not self.Active then return end
-                    local Expected = DesiredProperties(Object)[Property]
-                    if Expected ~= nil and Object[Property] ~= Expected then Object[Property] = Expected end
+                    if self.Active and Records[Object] == Record then self:Apply(Object) end
                 end)
             end
             if Object[Property] ~= Value then Object[Property] = Value end
@@ -123,7 +178,7 @@ return function(Context)
     end
 
     function Controller:Observe(Object)
-        if not self.Active then return end
+        if not self.Active or not InWorkspace(Object) then return end
         -- A streamed trigger can arrive after its lock/prompt. Revisit that
         -- door immediately so all of its protection becomes ready together.
         if Object.Name == "Hidden" and Object.Parent
@@ -140,7 +195,7 @@ return function(Context)
     end
 
     function Controller:Scan(Container)
-        if not self.Active or not Container then return end
+        if not self.Active or not InWorkspace(Container) then return end
         if Rules[Container.Name] then self:Observe(Container) end
         for _, Object in ipairs(Container:GetDescendants()) do
             if Rules[Object.Name] then self:Observe(Object) end
@@ -153,47 +208,72 @@ return function(Context)
     end
 
     function Controller:RequestAhead()
-        if not self.Active or not Workspace.StreamingEnabled then return end
+        if not self.Active then return end
+        if not Workspace.StreamingEnabled then StopStream(); return end
         local Enabled = false
         for _, Rule in pairs(Rules) do if IsOn(Rule.Toggle) then Enabled = true; break end end
-        if not Enabled then return end
-        if StreamBusy then StreamPending = true; return end
+        if not Enabled then StopStream(); return end
         local Number = CurrentRoomNumber()
+        if Stream and Stream.Number ~= Number then StopStream() end
         local Current = Rooms:FindFirstChild(tostring(Number))
         local Next = Rooms:FindFirstChild(tostring(Number + 1))
         local Target = Next and (Next:FindFirstChild("RoomEntrance") or Next:FindFirstChild("RoomExit"))
             or (Current and Current:FindFirstChild("RoomExit"))
-        if not Target or not Target:IsA("BasePart") then return end
-        local Key = tostring(Number + 1)
+        if not Target or not Target:IsA("BasePart") or not InWorkspace(Target) then
+            StopStream()
+            return
+        end
+        if Stream then Stream.Pending = true; return end
+        local Key, Now = Number + 1, Clock()
         -- Coalesce room-added, room-number and config events for the same door.
-        if Streamed[Key] and tick() - Streamed[Key] < 1 then return end
-        Streamed[Key], StreamBusy = tick(), true
-        task.spawn(function()
-            if self.Active then
-                -- This can only stream instances that the server has created.
-                pcall(function() Player:RequestStreamAroundAsync(Target.Position, 2) end)
-            end
-            StreamBusy = false
-            if not self.Active then return end
-            self:Scan(Rooms:FindFirstChild(tostring(CurrentRoomNumber() + 1)))
-            if StreamPending then StreamPending = false; self:ScheduleAhead() end
+        -- Only the last request is retained; backtracking to another door is free
+        -- to request again, and the same door can be retried after one second.
+        if LastStreamKey == Key and Now - LastStreamAt < 1 then return end
+        LastStreamKey, LastStreamAt = Key, Now
+        -- Keep a value position, never a target Instance/room across the yield.
+        local State = { Number = Number, RoomName = RoomOf(Target).Name, Position = Target.Position }
+        Stream = State
+        State.Thread = coroutine.create(function()
+            if not self.Active or Stream ~= State then return end
+            -- This can only stream instances that the server has created.
+            pcall(function() Player:RequestStreamAroundAsync(State.Position, 2) end)
+            if not self.Active or Stream ~= State then return end
+            local Pending = State.Pending
+            Stream = nil
+            table.clear(State)
+            if CurrentRoomNumber() == Number then self:Scan(Rooms:FindFirstChild(tostring(Number + 1))) end
+            if Pending then self:ScheduleAhead() end
         end)
+        Tasks.spawn(State.Thread)
     end
 
     function Controller:ScheduleAhead()
-        if not self.Active or Scheduled then return end
-        Scheduled = true
-        task.defer(function()
-            Scheduled = false
+        if not self.Active then return end
+        if Stream and Stream.Number ~= CurrentRoomNumber() then StopStream() end
+        if Scheduled then return end
+        Scheduled = coroutine.create(function()
+            Scheduled = nil
             if self.Active then self:RequestAhead() end
         end)
+        Tasks.defer(Scheduled)
+    end
+
+    function Controller:Release(Container)
+        if not Container then return end
+        for Object, Record in pairs(Records) do
+            if Object == Container or Object:IsDescendantOf(Container) then Restore(Object, Record) end
+        end
+        for Root in pairs(Roots) do
+            if Root == Container or Root:IsDescendantOf(Container) then Roots[Root] = nil end
+        end
+        if Stream and (Container == Rooms or Container.Name == Stream.RoomName) then StopStream() end
     end
 
     function Controller:Refresh()
         if not self.Active then return end
         for Object in pairs(Records) do self:Apply(Object) end
         for Root in pairs(Roots) do
-            if Root:IsDescendantOf(Workspace) then self:Observe(Root) else Roots[Root] = nil end
+            if InWorkspace(Root) then self:Observe(Root) else Roots[Root] = nil end
         end
         self:ScheduleAhead()
     end
@@ -202,21 +282,58 @@ return function(Context)
         if not self.Active then return end
         self.Active = false
         for _, Connection in ipairs(Connections) do Connection:Disconnect() end
+        table.clear(Connections)
+        local Deferred = Scheduled
+        Scheduled, LastStreamKey, LastStreamAt = nil, nil, nil
+        Cancel(Deferred)
+        StopStream()
         for Object, Record in pairs(Records) do Restore(Object, Record) end
         table.clear(Roots)
+        table.clear(RetiredRooms)
     end
     Controller.Disconnect = Controller.Destroy
+
+    function Controller:GetStats()
+        local RootCount, RecordCount, SignalCount = 0, 0, 0
+        for _ in pairs(Roots) do RootCount += 1 end
+        for _, Record in pairs(Records) do
+            RecordCount += 1
+            if Record.Ancestry then SignalCount += 1 end
+            for _ in pairs(Record.Signals) do SignalCount += 1 end
+        end
+        return {
+            Roots = RootCount, Records = RecordCount, ObjectConnections = SignalCount,
+            Connections = #Connections, CooldownEntries = LastStreamKey ~= nil and 1 or 0,
+            StreamBusy = Stream ~= nil, StreamPending = Stream ~= nil and Stream.Pending == true,
+            Scheduled = Scheduled ~= nil,
+        }
+    end
 
     -- Subscribe before taking the initial snapshot so streaming during the scan
     -- cannot leave an unprotected gap. Late hitboxes use the same immediate path.
     table.insert(Connections, Workspace.DescendantAdded:Connect(function(Object) Controller:Observe(Object) end))
+    table.insert(Connections, Workspace.DescendantRemoving:Connect(function(Object)
+        Roots[Object] = nil
+        RetiredRooms[Object] = nil
+        if Records[Object] then Restore(Object, Records[Object]) end
+        if Object == Rooms or (Stream and Object.Parent == Rooms and Object.Name == Stream.RoomName) then StopStream() end
+    end))
     table.insert(Connections, Rooms.ChildAdded:Connect(function(Room)
+        RetiredRooms[Room] = nil
         Controller:Scan(Room)
+        Controller:ScheduleAhead()
+    end))
+    table.insert(Connections, Rooms.ChildRemoved:Connect(function(Room)
+        if Controller.Active and Room:IsDescendantOf(Workspace) then RetiredRooms[Room] = true end
+        Controller:Release(Room)
         Controller:ScheduleAhead()
     end))
     table.insert(Connections, Player:GetAttributeChangedSignal("CurrentRoom"):Connect(function() Controller:ScheduleAhead() end))
     if Context.LatestRoom then
         table.insert(Connections, Context.LatestRoom:GetPropertyChangedSignal("Value"):Connect(function() Controller:ScheduleAhead() end))
+    end
+    if Context.LastRoom then
+        table.insert(Connections, Context.LastRoom:GetPropertyChangedSignal("Value"):Connect(function() Controller:ScheduleAhead() end))
     end
     Controller:Scan(Rooms)
     for _, Object in ipairs(Workspace:GetChildren()) do

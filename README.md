@@ -48,6 +48,14 @@ relevant entity bypass) to use its protection. Turning a bypass off or unloading
 the original part properties. Next-door streaming requests run in the background;
 they do not generate rooms or entities that the server has not created yet.
 
+DOORS releases hub-owned ESP, connections, workers, path markers and cached
+references when their room or source leaves the world. Loaded rooms stay available
+for backtracking; room cleanup never deletes game-owned rooms. Repeated room-cycle
+tests check that retained resources return to baseline. Total Roblox process RAM
+also includes game and engine allocations; a live 3–4-hour RAM comparison has not
+been performed. Current hub resource counts are available through
+`getgenv().Abysall.RoomResources:GetStats()`.
+
 DOORS **Velocity Manipulation** uses **V** to toggle forward movement at the
 selected speed. Both methods hold altitude while collisions are disabled;
 **Pivot** advances in small steps based on frame time. Fly, hiding, cutscenes and

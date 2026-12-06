@@ -25,6 +25,10 @@ assert(loadstring(Doors, "Doors/full"))
 local ToggleSetup = section(Forsaken, "local Unloaded = false", "\nlocal function OnChange")
 local SpySetup = section(Forsaken, "local LastRecorded,", '\nOnChange("LogAbilityArgs"')
 local DoorsSetup = section(Doors, "local DoorsHookStates =", '\nif Services.ReplicatedStorage:FindFirstChild("ModulesClient")')
+local DoorsObjects = assert(loadstring(section(Doors, "local Objects = {", "\nGlobals.IncompatibleMessage")
+    .. "\nreturn Objects", "Doors/objects"))
+local DoorsRemoveESP = section(Doors, "Functions.RemoveESP = function(Object)", "\nFunctions.BlacklistESP =")
+local DoorsRestoreRoomPrompt = section(Doors, "Functions.RestoreRoomPrompt = function(Prompt)", "\nFunctions.UpdateESPColor =")
 
 local function hookContext(ReturnOriginal, CaptureOriginal, MutateInPlace)
     local Calls, Current, Counts, Genvironment, Cells = {}, {}, {}, {}, {}
@@ -115,9 +119,15 @@ local function hookFixture(Kind, Context)
             CheckCompatability = function() return true end,
             StopVelocityManipulation = function() end,
             RestoreInfinitePromptHolds = function() end,
+            ApplyPositionSpoof = function() end,
+            GetCurrentSpeed = function() return 16 end,
         },
         Globals = { RoomsAutoWalkActive = true }, Humanoid = Human, Floor = "Rooms",
-        Character = { GetAttribute = function() return false end },
+        Character = {
+            GetAttribute = function() return false end,
+            SetAttribute = function() end,
+            FindFirstChild = function() return nil end,
+        },
         RootPart = { CFrame = { LookVector = "spoof" } },
         ShouldSpoofCreakLook = function() return false end,
     }, { __index = Base })
@@ -126,7 +136,27 @@ local function hookFixture(Kind, Context)
         Setup = "local BackstabGeneration, FarmGeneration = 0, 0\n" .. SpySetup
         Return = "\nInstallSpy()\nreturn function() return LastRecorded end"
     else
-        Setup, Return = DoorsSetup, "\nreturn function() end"
+        -- The extracted unload still owns Main's idle room caches and helpers.
+        Context.Globals.Abysall = Session
+        Env.Objects = DoorsObjects()
+        for _, Name in ipairs({ "ESPConnections", "RoomESPOptions", "RoomNodeOwners", "PartProperties",
+            "FakePrompts", "DroneWalkedIntoParents", "WaterParts", "ForgetProcessing", "ForgetNotified",
+            "PromptsToFire", "Modules", "FakeEvents" }) do Env[Name] = {} end
+        for _, Name in ipairs({ "ESPBlacklist", "DupeDoorWatchers", "LiveEntitiesSeen", "PromptCooldown",
+            "CreakModels" }) do Env[Name] = setmetatable({}, { __mode = "k" }) end
+        Env.RoomResources = { Active = true, Destroy = function(Self) Self.Active = false end }
+        Session.RoomResources = Env.RoomResources
+        Env.SetCreakTouch, Env.RestoreCreakModels = function() end, function() end
+        Env.Services.Lighting = { FogEnd = 100 }
+        local Globals = Env.Globals
+        Globals.ObjectQueue, Globals.HandlingObjects, Globals.HonchoBoxes = {}, {}, {}
+        Globals.ProcessedObjects = setmetatable({}, { __mode = "k" })
+        Globals.QueuedSet, Globals.Stuck = setmetatable({}, { __mode = "k" }), setmetatable({}, { __mode = "k" })
+        Globals.DroneStampedeState = { CachedClockLabels = {}, CachedTimeValues = {}, CachedArchivesClocks = {} }
+        Globals.FogInstances, Globals.FogConnections, Globals.OldFog = {}, {}, 100
+        Globals.SeekNodesFolder, Globals.RoomsNodesFolder = { Destroy = function() end }, { Destroy = function() end }
+        Setup = "local Session = Abysall\n" .. DoorsRemoveESP .. "\n" .. DoorsRestoreRoomPrompt .. "\n" .. DoorsSetup
+        Return = "\nreturn function() end"
     end
     local Text = Kind == "Forsaken" and Forsaken or Doors
     local Chunk = assert(loadstring(ToggleSetup .. "\n" .. Setup .. "\n" .. callback(Text, "Library:OnUnload(function()") .. Return, Kind .. "/hooks"))

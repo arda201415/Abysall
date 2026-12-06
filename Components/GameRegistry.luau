@@ -6,9 +6,9 @@ local Registry = {
         {
             Id = "Doors", Name = "DOORS", GameIds = { 2440500124 },
             PlaceScripts = { [6516141723] = "Lobby" },
-            Dependencies = { "Games/Doors/RoomProtection.luau", "Games/Doors/InfiniteItems.luau" },
+            Dependencies = { "Games/Doors/RoomProtection.luau", "Games/Doors/RoomResources.luau", "Games/Doors/InfiniteItems.luau" },
             Updated = "2026-12-06", Coverage = "Lobby and in-game floors",
-            Features = { "Entity alerts", "Player, item and entity ESP", "Early contact protection", "Puzzle helpers", "Rooms automation" },
+            Features = { "Entity alerts", "Player, item and entity ESP", "Early contact protection", "Puzzle helpers", "Rooms automation", "Room resource cleanup" },
         },
         {
             Id = "MurderDuels", Name = "Murder Duels", PlaceIds = { 120851538706364, 120783481568445 },

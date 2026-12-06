@@ -29,6 +29,11 @@ local Main = source("Games/Doors/Main.luau"):gsub("\r\n", "\n")
 local Module = source("Games/Doors/InfiniteItems.luau")
 assert(loadstring(Main, "Doors/full"))
 local Factory = assert(loadstring(Module, "Doors/InfiniteItems"))()
+local MainObjects = assert(loadstring(section(Main, "local Objects = {", "\nGlobals.IncompatibleMessage")
+    .. "\nreturn Objects", "Doors/objects"))
+local ToggleSetup = section(Main, "local Unloaded = false", "\nlocal function BindChange")
+local RemoveESP = section(Main, "Functions.RemoveESP = function(Object)", "\nFunctions.BlacklistESP =")
+local RestoreRoomPrompt = section(Main, "Functions.RestoreRoomPrompt = function(Prompt)", "\nFunctions.UpdateESPColor =")
 local ItemNames = assert(loadstring(section(Main, "local ItemNames = {", "\n}") .. "\n}\nreturn ItemNames"))()
 local Holds = section(Main, "Functions.IsInfiniteItemPrompt = function(Prompt)", "\nlocal function GetHiddenContainer")
 local Dispatch = section(Main, "Functions.RawFirePrompt = Functions.FirePrompt", "\nlocal AutoInteractBlacklist")
@@ -39,7 +44,7 @@ local Manual = callback(Main, "Connections.PromptAnimationFixer1 =")
 local Triggered = callback(Main, "Connections.InfiniteItemsHandler =")
 local Changes = callback(Main, 'OnChange("InfiniteItemsToggle", function(Value)') .. "\n"
     .. callback(Main, "BindChange(Options.InfiniteItemsList, function()")
-local Unload = section(Main, "Library:OnUnload(function()", "\n\tDetachDoorsHooks()") .. "\nend)"
+local Unload = callback(Main, "Library:OnUnload(function()")
 
 local function scheduler()
     local S = { Now = 0, Jobs = {}, Serial = 0, Cancelled = {}, CancelCount = 0 }
@@ -394,20 +399,40 @@ local function fixture()
         GetDropRemote = function() return F.Remote end,
         Notify = function(Message) table.insert(F.Notifications, Message) end,
     })
-    F.Functions = { InfiniteItems = F.Controller, FirePrompt = F.Raw }
+    F.Functions = {
+        InfiniteItems = F.Controller, FirePrompt = F.Raw,
+        StopVelocityManipulation = function() end, ApplyPositionSpoof = function() end,
+    }
     F.Functions.HasItem = function(Name, Equipped)
         return F.Character:FindFirstChild(Name) or (not Equipped and F.Backpack:FindFirstChild(Name))
     end
     local Hooks, SelectionChanged, UnloadCallback = {}, nil, nil
     local Animation = { Stop = function() F.AnimationCalls += 1 end, Play = function() F.AnimationCalls += 1 end }
-    F.Globals = { UseAnimation = Animation, UseAnimationBreak = Animation }
-    F.Objects = { Prompts = { F.Lock } }
+    F.Globals = {
+        UseAnimation = Animation, UseAnimationBreak = Animation,
+        ObjectQueue = {}, HandlingObjects = {}, HonchoBoxes = {},
+        ProcessedObjects = setmetatable({}, { __mode = "k" }),
+        QueuedSet = setmetatable({}, { __mode = "k" }), Stuck = setmetatable({}, { __mode = "k" }),
+        DroneStampedeState = { CachedClockLabels = {}, CachedTimeValues = {}, CachedArchivesClocks = {} },
+        FogInstances = {}, FogConnections = {}, OldFog = 100,
+        SeekNodesFolder = node("Folder", "SeekNodes", F.World),
+        RoomsNodesFolder = node("Folder", "RoomsNodes", F.World),
+    }
+    F.Objects = MainObjects()
+    table.insert(F.Objects.Prompts, F.Lock)
+    F.Session = { ESPLibrary = { Unload = function() end } }
+    F.GameGlobals = { Abysall = F.Session }
     local Env = setmetatable({
         Functions = F.Functions, Toggles = F.Toggles, Options = F.Options, Globals = F.Globals,
         Character = F.Character, LocalPlayer = F.Player, Drops = F.Drops, ItemNames = ItemNames, Objects = F.Objects,
         Connections = {}, FakePrompts = {}, task = S.Task, Floor = "Hotel",
-        Services = { ProximityPromptService = { PromptButtonHoldBegan = F.HoldBegan, PromptTriggered = F.Triggered } },
-        ToggleOn = function(Name) return F.Toggles[Name] and F.Toggles[Name].Value end,
+        Abysall = F.Session, getgenv = function() return F.GameGlobals end,
+        Services = {
+            ProximityPromptService = { PromptButtonHoldBegan = F.HoldBegan, PromptTriggered = F.Triggered },
+            Lighting = { FogEnd = 100 },
+        },
+        DetachDoorsHooks = function() end,
+        SetCreakTouch = function() end, RestoreCreakModels = function() end,
         OnChange = function(Name, Fn) Hooks[Name] = Fn end,
         BindChange = function(_, Fn) SelectionChanged = Fn end,
         Library = {
@@ -415,10 +440,19 @@ local function fixture()
             Notify = function(_, Message) table.insert(F.Notifications, Message) end,
         },
     }, { __index = Base })
+    -- Full Main unload also disposes room state when only prompt work is active.
+    for _, Name in ipairs({ "ESPConnections", "RoomESPOptions", "RoomNodeOwners", "PartProperties",
+        "DroneWalkedIntoParents", "WaterParts", "ForgetProcessing", "ForgetNotified", "PromptsToFire",
+        "Modules", "FakeEvents" }) do Env[Name] = {} end
+    for _, Name in ipairs({ "ESPBlacklist", "DupeDoorWatchers", "LiveEntitiesSeen", "PromptCooldown",
+        "CreakModels" }) do Env[Name] = setmetatable({}, { __mode = "k" }) end
+    Env.RoomResources = { Active = true, Destroy = function(Self) Self.Active = false end }
+    F.Session.RoomResources = Env.RoomResources
     F.Environment = Env
-    local Text = Holds .. "\n" .. Dispatch .. "\n" .. Gate .. "\n" .. Trigger .. "\n" .. Manual .. "\n"
-        .. Triggered .. "\n" .. Changes .. "\n" .. Unload
-    setfenv(assert(loadstring(Text, "Doors/prompt-gates")), Env)()
+    local Text = "local Session = Abysall\n" .. ToggleSetup .. "\n" .. RemoveESP .. "\n" .. RestoreRoomPrompt .. "\n" .. Holds .. "\n"
+        .. Dispatch .. "\n" .. Gate .. "\n" .. Trigger .. "\n" .. Manual .. "\n"
+        .. Triggered .. "\n" .. Changes .. "\n" .. Unload .. "\nreturn ToggleOn"
+    Env.ToggleOn = setfenv(assert(loadstring(Text, "Doors/prompt-gates")), Env)()
     function F:Begin() return self.Controller:Begin(self.Tool, self.Lock) end
     function F:Settle() for _ = 1, 3 do S:Advance(0) end end
     function F:Start() assert(self:Begin()); self:Settle() end
@@ -428,7 +462,14 @@ local function fixture()
         if Hooks[Name] then Hooks[Name](Value) else self.Functions.RefreshInfinitePromptHolds() end
     end
     function F:Select(Value) self.Options.InfiniteItemsList.Value = Value; SelectionChanged() end
-    function F:Unload() UnloadCallback() end
+    function F:Unload()
+        local Owner = self.GameGlobals.Abysall
+        UnloadCallback()
+        assert(not Env.RoomResources.Active, "Main unload left room resources active")
+        assert(self.GameGlobals.Abysall == (if Owner == self.Session then nil else Owner),
+            "Main unload cleared the wrong session owner")
+        for _, Array in pairs(self.Objects) do assert(next(Array) == nil, "Main unload retained an object array") end
+    end
     function F:AssertIdle()
         assert(not self.Controller:IsBusy(), "Controller kept its busy state")
         assert(self.Controller.Replaying == nil, "Replay guard leaked after the sequence")
@@ -524,24 +565,20 @@ local function mainFixture()
     }, { __index = Base })
     local NativeFactory = setfenv(assert(loadstring(Module, "Doors/InfiniteItems/Main-context")), Runtime)()
     local Downloads, Loads = 0, 0
-    F.Session = {
-        FetchModules = function(Modules)
-            assert(type(Modules.InfiniteItems) == "string")
-            Downloads += 1
-            return { InfiniteItems = Module }
-        end,
-        RunModule = function(Text, Name)
-            assert(Text == Module and Name == "Doors/InfiniteItems")
-            Loads += 1
-            return function(Context)
-                F.MainContext = Context
-                return NativeFactory(Context)
-            end
-        end,
-    }
-    F.GameGlobals = { Abysall = F.Session }
-    Env.Abysall = F.Session
-    Env.getgenv = function() return F.GameGlobals end
+    -- Keep the owner already captured by Main's unload callback.
+    F.Session.FetchModules = function(Modules)
+        assert(type(Modules.InfiniteItems) == "string")
+        Downloads += 1
+        return { InfiniteItems = Module }
+    end
+    F.Session.RunModule = function(Text, Name)
+        assert(Text == Module and Name == "Doors/InfiniteItems")
+        Loads += 1
+        return function(Context)
+            F.MainContext = Context
+            return NativeFactory(Context)
+        end
+    end
     Env.Services.Workspace, Env.Services.RunService = F.World, { Heartbeat = F.Heartbeat }
     Env.RemotesFolder = { FindFirstChild = function(_, Name)
         assert(Name == "DropItem")
@@ -558,7 +595,7 @@ local function mainFixture()
         F.RefreshCalls += 1
         Refresh()
     end
-    setfenv(assert(loadstring(Initialization, "Doors/controller-initialization")), Env)()
+    setfenv(assert(loadstring("local Session = Abysall\n" .. Initialization, "Doors/controller-initialization")), Env)()
     F.Controller = F.Functions.InfiniteItems
     assert(Downloads == 1 and Loads == 1 and F.MainContext and F.Heartbeat:Count() == 1)
     return F
@@ -1734,7 +1771,8 @@ for _, Owner in ipairs({ "original owner", "cleared global" }) do
         if Owner == "cleared global" then F.GameGlobals.Abysall = nil end
         F:Unload()
         assert(F.Globals.InfiniteItemsUnloaded and F.Controller.Closing and not F.Controller.Destroyed)
-        assert(F.MainContext.CanRecover() and F.MainContext.IsCurrent() == (Owner == "original owner"))
+        assert(F.GameGlobals.Abysall == nil and F.MainContext.CanRecover() and not F.MainContext.IsCurrent(),
+            "Main unload did not release its captured session while retaining recovery")
         assert(not F:Begin(), "Closing controller accepted a new interaction")
         assert(F.Controller.Active == State and State.Deadline == Deadline and F.Heartbeat:Count() == 1,
             "Unload abandoned or extended the accepted drop")

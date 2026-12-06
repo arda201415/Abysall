@@ -1,4 +1,5 @@
 local LoadStart = tick()
+local Session = Abysall
 if not Abysall or not Abysall.Interface then
     warn("[Abysall] Doors direkt calistirildi: once ana Loader (README loadstring) calistir.")
     return
@@ -10,8 +11,10 @@ local SaveManager = Abysall.Interface.SaveManager
 local ThemeManager = Abysall.Interface.ThemeManager
 
 local Toggles = Library.Toggles
+local Unloaded = false
 -- Toggle okumalarini nil-guvenli yapar; anahtar yoksa false doner (kutuphane sifirlanirsa cokmeyi onler)
 local function ToggleOn(Name)
+	if Unloaded then return false end
 	local T = Toggles and Toggles[Name]
 	if T == nil then return false end
 	return T.Value == true
@@ -22,7 +25,7 @@ local function BindChange(Control, Fn)
 	-- before character/UI references exist, so only handle subsequent changes.
 	local Registering = true
 	Control:OnChanged(function(...)
-		if Registering then return end
+		if Registering or Unloaded then return end
 		return Fn(...)
 	end)
 	Registering = false
@@ -51,6 +54,7 @@ local ESPConnections = {}
 local Groupboxes = {}
 local FakePrompts = {}
 local Functions = {}
+local RoomResources
 local PartProperties = {}
 
 local Objects = {
@@ -525,6 +529,13 @@ if not Library.Scheme then
 	})
 end
 
+Functions.WaitNotificationSource = function(Source)
+	while not Unloaded and Source:IsDescendantOf(Services.Workspace)
+		and (not RoomResources or RoomResources:IsAlive(Source)) do
+		task.wait(0.1)
+	end
+end
+
 function NotificationLibrary:Notify(TitleText, Desc, Delay)
 	task.spawn(function()
 		local Notification = Instance.new("Frame")
@@ -603,7 +614,7 @@ function NotificationLibrary:Notify(TitleText, Desc, Delay)
 
 		task.wait(0.25)
 		if typeof(Delay) == "Instance" then
-			Delay.Destroying:Wait()
+			Functions.WaitNotificationSource(Delay)
 		else
 			Services.TweenService:Create(
 				Line,
@@ -613,6 +624,7 @@ function NotificationLibrary:Notify(TitleText, Desc, Delay)
 			task.wait(Delay - 0.25)
 		end
 
+		if Unloaded then Notification:Destroy(); return end
 		Notification:SetAttribute("Destroying", true)
 
 		Services.TweenService:Create(
@@ -656,8 +668,10 @@ Globals.DoorsNotify = function(NotifyOptions)
 		Sound.Parent = Parent
 		task.spawn(function()
 			task.wait(0.1)
+			if Unloaded then Sound:Destroy(); return end
 			Sound:Play()
-			Sound.Ended:Wait()
+			local Started = tick()
+			while not Unloaded and Sound.Playing and tick() - Started < 15 do task.wait(0.1) end
 			Sound:Destroy()
 		end)
 	end
@@ -700,11 +714,12 @@ Globals.DoorsNotify = function(NotifyOptions)
 		):Play()
 
 		if typeof(NotifyOptions.Time) == "Instance" then
-			NotifyOptions.Time.Destroying:Wait()
+			Functions.WaitNotificationSource(NotifyOptions.Time)
 		else
 			task.wait(NotifyOptions.Time or 5)
 		end
 
+		if Unloaded then Achievement:Destroy(); return end
 		Achievement.Frame:TweenPosition(UDim2.new(1.1, 0, 0, 0), "In", "Quad", 0.5, true)
 		task.wait(0.5)
 		Achievement:TweenSize(UDim2.new(1, 0, -0.1, 0), "InOut", "Quad", 0.5, true)
@@ -721,6 +736,7 @@ task.spawn(function()
 	if Ok and Mod then Globals.STX = Mod end
 end)
 Functions.Notify = function(Settings)
+	if Unloaded then return end
 	local HiddenContainer = GetHiddenContainer()
 
 	if not Settings.Body then
@@ -1260,29 +1276,34 @@ if RemotesFolder:FindFirstChild("FootstepRemoteThatWeNeed") then
 end
 
 Globals.FogInstances = {}
+Globals.FogConnections = {}
 Globals.OldFog = Services.Lighting.FogEnd
 
-for _, Object in Services.Lighting:GetChildren() do
-	if Object:IsA("Atmosphere") then
-		Object:SetAttribute("Density_Old", Object.Density)
-
-		local AtmoConnection = Object:GetPropertyChangedSignal("Density"):Connect(function()
-			if Object.Density ~= 0 then
-				Object:SetAttribute("Density_Old", Object.Density)
-			end
-			if ToggleOn("RemoveCameraFog") then
-				Object.Density = 0
-			end
-		end)
-
-		Object.Destroying:Once(function()
-			AtmoConnection:Disconnect()
-		end)
-
-		table.insert(Connections, AtmoConnection)
-		table.insert(Globals.FogInstances, Object)
-	end
+Functions.ForgetFog = function(Object)
+	local Connection = Globals.FogConnections[Object]
+	if not Connection then return end
+	Globals.FogConnections[Object] = nil
+	Connection:Disconnect()
+	local Pos = table.find(Connections, Connection)
+	if Pos then table.remove(Connections, Pos) end
+	local Index = table.find(Globals.FogInstances, Object)
+	if Index then table.remove(Globals.FogInstances, Index) end
+	pcall(function() Object.Density = Object:GetAttribute("Density_Old") end)
 end
+Functions.WatchFog = function(Object)
+	if Unloaded or not Object:IsA("Atmosphere") or Globals.FogConnections[Object] then return end
+	Object:SetAttribute("Density_Old", Object.Density)
+	if ToggleOn("RemoveCameraFog") then Object.Density = 0 end
+	local Connection = Object:GetPropertyChangedSignal("Density"):Connect(function()
+		if Object.Density ~= 0 then Object:SetAttribute("Density_Old", Object.Density) end
+		if ToggleOn("RemoveCameraFog") then Object.Density = 0 end
+	end)
+	Globals.FogConnections[Object] = Connection
+	table.insert(Connections, Connection)
+	table.insert(Globals.FogInstances, Object)
+end
+for _, Object in Services.Lighting:GetChildren() do Functions.WatchFog(Object) end
+Connections.FogRemoved = Services.Lighting.DescendantRemoving:Connect(Functions.ForgetFog)
 
 Globals.SeekNodesFolder = Instance.new("Folder", Services.Workspace)
 Globals.SeekNodesFolder.Name = Abysall.ESPLibrary:GenerateRandomString()
@@ -1529,7 +1550,8 @@ Globals.PromptContainer = Instance.new("Folder")
 Globals.PromptContainer.Name = "PromptContainer"
 Globals.PromptContainer.Parent = GetHiddenContainer()
 
-local ESPBlacklist = {}
+local ESPBlacklist = setmetatable({}, { __mode = "k" })
+local RoomESPOptions = {}
 
 -- MotorReplication yoksa/yendien adlandirilmissa patlamasin diye guvenli ates
 Functions.FireMotor = function(...)
@@ -1542,64 +1564,26 @@ Functions.AddESP = function(ESPOptions, RoomBased)
 	local Object = ESPOptions.Object
 
 	-- Olu obje (odasi silinmis kapi/esya vs.): hayalet ESP olusmasin
-	if not Object or Object.Parent == nil then
+	if Unloaded or not Object or not Object:IsDescendantOf(Services.Workspace) then
 		return
 	end
 
-	if table.find(ESPBlacklist, Object) then
+	if ESPBlacklist[Object] then
 		return
 	end
 
 	if RoomBased then
-		local CurrentRoom = tonumber(LocalPlayer:GetAttribute("CurrentRoom"))
-		local ObjectRoom = tonumber(Object:GetAttribute("ParentRoom"))
-
-		if ObjectRoom == CurrentRoom or (table.find(Objects.Doors, Object) and ObjectRoom == CurrentRoom + 1) then
-			Abysall.ESPLibrary:AddESP(ESPOptions)
-		end
-
-		-- Ayni objeye ikinci baglanti sizmasin: eskisi varsa once kopar.
-		-- Yoksa her toggle/oda degisiminde handler birikir, ESP titrer/bozulur.
-		local OldConn = ESPConnections[Object]
-		if OldConn then
-			pcall(function() OldConn:Disconnect() end)
-			ESPConnections[Object] = nil
-			local OldPos = table.find(Connections, OldConn)
-			if OldPos then table.remove(Connections, OldPos) end
-		end
-
-		local RoomConnection = LocalPlayer:GetAttributeChangedSignal("CurrentRoom"):Connect(function()
-			if Abysall.ESPLibrary.ColorTable[Object] then
-				ESPOptions.Color = Abysall.ESPLibrary.ColorTable[Object]
-			end
-
-			local NewCurrentRoom = tonumber(LocalPlayer:GetAttribute("CurrentRoom"))
-			local ObjRoom = tonumber(Object:GetAttribute("ParentRoom"))
-
-			if ObjRoom == NewCurrentRoom or (table.find(Objects.Doors, Object) and ObjRoom == NewCurrentRoom + 1) then
-				Abysall.ESPLibrary:AddESP(ESPOptions)
-			else
-				Abysall.ESPLibrary:RemoveESP(Object)
-			end
-		end)
-
-		table.insert(Connections, RoomConnection)
-		ESPConnections[Object] = RoomConnection
-
-		Object.Destroying:Once(function()
-			RoomConnection:Disconnect()
-			if Abysall then
-				Abysall.ESPLibrary:RemoveESP(Object)
-			end
-			local Pos = table.find(Connections, RoomConnection)
-			if Pos then table.remove(Connections, Pos) end
-		end)
+		-- One room-change listener serves all room ESP; toggles no longer leave
+		-- one Destroying closure and player listener behind for every re-add.
+		RoomESPOptions[Object] = ESPOptions
+		Functions.RefreshRoomESP(Object, ESPOptions)
 	else
-		Abysall.ESPLibrary:AddESP(ESPOptions)
+		Session.ESPLibrary:AddESP(ESPOptions)
 	end
 end
 
 Functions.RemoveESP = function(Object)
+	RoomESPOptions[Object] = nil
 	local Conn = ESPConnections[Object]
 	if Conn then
 		Conn:Disconnect()
@@ -1607,11 +1591,45 @@ Functions.RemoveESP = function(Object)
 		local Pos = table.find(Connections, Conn)
 		if Pos then table.remove(Connections, Pos) end
 	end
-	Abysall.ESPLibrary:RemoveESP(Object)
+	Session.ESPLibrary:RemoveESP(Object)
 end
 
 Functions.BlacklistESP = function(Object)
-	table.insert(ESPBlacklist, Object)
+	if not Unloaded and Object:IsDescendantOf(Services.Workspace) then ESPBlacklist[Object] = true end
+end
+
+Functions.RefreshRoomESP = function(Object, ESPOptions)
+	if Unloaded or not Object:IsDescendantOf(Services.Workspace) then return end
+	local Number = tonumber(LocalPlayer:GetAttribute("CurrentRoom"))
+	local ObjectRoom = tonumber(Object:GetAttribute("ParentRoom"))
+	local ESP = Session.ESPLibrary
+	if Number and (ObjectRoom == Number or (table.find(Objects.Doors, Object) and ObjectRoom == Number + 1)) then
+		ESP:AddESP(ESPOptions)
+	else
+		ESP:RemoveESP(Object)
+	end
+end
+
+Functions.ForgetObjectESP = function(Object)
+	-- Surviving streamed-out prompts must recover their original settings before
+	-- their last tracked reference is removed, including false and zero values.
+	if Object:IsA("ProximityPrompt") then Functions.RestoreRoomPrompt(Object) end
+	Functions.RemoveESP(Object)
+	local ESP = Session.ESPLibrary
+	if ESP.ForgetESP then ESP:ForgetESP(Object) end
+end
+
+Functions.RestoreRoomPrompt = function(Prompt)
+	for _, Property in ipairs({ "HoldDuration", "RequiresLineOfSight", "MaxActivationDistance" }) do
+		local Original = Prompt:GetAttribute(Property .. "_Old")
+		if Original ~= nil then pcall(function() Prompt[Property] = Original end) end
+	end
+end
+
+Functions.UpdateESPColor = function(Object, Color)
+	local Pending = RoomESPOptions[Object]
+	if Pending then Pending.Color = Color end
+	Session.ESPLibrary:UpdateObjectColor(Object, Color)
 end
 
 Functions.GetDoorNumber = function(Object)
@@ -1801,7 +1819,7 @@ OnChange("DisableIdleKick", function(Value)
 		end
 	end
 end)
-LocalPlayer.Idled:Connect(function()
+Connections.Idled = LocalPlayer.Idled:Connect(function()
 	if ToggleOn("DisableIdleKick") then
 		Services.VirtualUser:CaptureController()
 		Services.VirtualUser:ClickButton2(Vector2.new())
@@ -1968,6 +1986,26 @@ local RoomProtection = Abysall.RunModule(ProtectionSource, "Doors/RoomProtection
 })
 Abysall.RoomProtection = RoomProtection
 Connections.RoomProtection = RoomProtection
+
+local ResourceSource = Session.FetchModules({
+	RoomResources = "https://raw.githubusercontent.com/arda201415/Abysall/refs/heads/main/Games/Doors/RoomResources.luau",
+}, "Preparing room cleanup", 0.9, 0.9).RoomResources
+RoomResources = Session.RunModule(ResourceSource, "Doors/RoomResources")({
+	Workspace = Services.Workspace, Rooms = CurrentRooms, Player = LocalPlayer,
+	RunService = Services.RunService, Objects = Objects, Connections = Connections,
+	ForgetESP = Functions.ForgetObjectESP,
+	IsCurrent = function() return not Unloaded and getgenv().Abysall == Session end,
+})
+Session.RoomResources = RoomResources
+RoomResources:AddMap(ESPBlacklist)
+RoomResources:AddMap(RoomESPOptions)
+RoomResources:AddMap(PartProperties)
+Connections.RoomESPChanged = LocalPlayer:GetAttributeChangedSignal("CurrentRoom"):Connect(function()
+	for Object, ESPOptions in pairs(RoomESPOptions) do
+		Functions.RefreshRoomESP(Object, ESPOptions)
+	end
+	RoomResources:Sweep()
+end)
 
 local CreakModels = setmetatable({}, { __mode = "k" })
 local CreakTouchState = setmetatable({}, { __mode = "k" })
@@ -2252,6 +2290,10 @@ end))
 local DroneWalkedIntoParents, DroneMovedConn = {}, nil
 local WaterParts, WaterConn = {}, nil
 local ForgetRunning, ForgetProcessing, ForgetNotified = false, {}, {}
+RoomResources:AddMap(DroneWalkedIntoParents)
+RoomResources:AddMap(WaterParts)
+RoomResources:AddMap(ForgetProcessing)
+RoomResources:AddMap(ForgetNotified)
 local TpNextDoorThread = nil
 
 -- Mevcut ArchivesClock okuyucumuzu kullan (Functions.ScanStampedeClockSources)
@@ -2334,6 +2376,7 @@ OnChange("BypassWater", function(Value)
 		local function ProcessRoom(Room)
 			if not tonumber(Room.Name) then return end
 			task.wait(3)
+			if not ToggleOn("BypassWater") or not RoomResources:IsAlive(Room) then return end
 			local Water = Room:FindFirstChild("Water")
 			if not Water or WaterParts[Water] then return end
 			local Part = Instance.new("Part")
@@ -2362,22 +2405,25 @@ OnChange("BypassWater", function(Value)
 				return
 			end
 			Part.Parent = Room
+			RoomResources:TrackInstance(Water, Part)
 			WaterParts[Water] = Part
 		end
 		local Latest = tonumber(LatestRoom.Value) or 0
 		for N = math.max(0, Latest - 4), Latest do
 			local Room = CurrentRooms and CurrentRooms:FindFirstChild(tostring(N))
-			if Room then task.spawn(ProcessRoom, Room) end
+			if Room then RoomResources:Spawn(Room, ProcessRoom, Room) end
 		end
 		WaterConn = CurrentRooms.ChildAdded:Connect(function(Room)
-			task.spawn(ProcessRoom, Room)
+			RoomResources:Spawn(Room, ProcessRoom, Room)
 		end)
+		Connections.WaterBypassConn = WaterConn
 	else
 		if WaterConn then pcall(function() WaterConn:Disconnect() end) WaterConn = nil end
-		for _, P in pairs(WaterParts) do
-			if P then pcall(function() P:Destroy() end) end
+		Connections.WaterBypassConn = nil
+		for Water, Platform in pairs(WaterParts) do
+			RoomResources:ReleaseInstance(Water, Platform)
 		end
-		WaterParts = {}
+		table.clear(WaterParts)
 	end
 end)
 
@@ -2413,8 +2459,8 @@ end)
 
 OnChange("ForgetMeNotSolver", function(Value)
 	ForgetRunning = false
-	ForgetProcessing = {}
-	ForgetNotified = {}
+	table.clear(ForgetProcessing)
+	table.clear(ForgetNotified)
 	if not Value then return end
 	ForgetRunning = true
 
@@ -2445,7 +2491,7 @@ OnChange("ForgetMeNotSolver", function(Value)
 		if not ForgetRunning or ForgetProcessing[Room] then return end
 		ForgetProcessing[Room] = true
 		task.wait(2)
-		if not ForgetRunning or not Room.Parent or not Room:FindFirstChild("ForgetMeNotVineDoors", true) then
+		if not ForgetRunning or not RoomResources:IsAlive(Room) or not Room:FindFirstChild("ForgetMeNotVineDoors", true) then
 			ForgetProcessing[Room] = nil
 			return
 		end
@@ -2499,15 +2545,15 @@ OnChange("ForgetMeNotSolver", function(Value)
 		for N = math.max(0, Latest - 4), Latest do
 			if not ForgetRunning then return end
 			local Room = CurrentRooms and CurrentRooms:FindFirstChild(tostring(N))
-			if Room and not ForgetProcessing[Room] then task.spawn(Run, Room) end
+			if Room and not ForgetProcessing[Room] then RoomResources:Spawn(Room, Run, Room) end
 		end
 	end
 
 	local Conn = CurrentRooms.ChildAdded:Connect(function(Room)
 		if not tonumber(Room.Name) then return end
-		task.spawn(function()
+		RoomResources:Spawn(Room, function()
 			task.wait(2)
-			if ForgetRunning and Room.Parent then task.spawn(Run, Room) end
+			if ForgetRunning and RoomResources:IsAlive(Room) then Run(Room) end
 		end)
 	end)
 	table.insert(Connections, Conn)
@@ -3039,7 +3085,7 @@ local function MakeESPToggle(ToggleKey, ColorKey, Text, Tooltip, ObjectsTable, L
 	end)
 	Options[ColorKey]:OnChanged(function(Value)
 		for _, Object in ObjectsTable do
-			Abysall.ESPLibrary:UpdateObjectColor(Object, Value)
+			Functions.UpdateESPColor(Object, Value)
 		end
 	end)
 end
@@ -3094,7 +3140,7 @@ OnChange("ObjectiveESPToggle", function(Value)
 end)
 Options.ObjectiveESPColor:OnChanged(function(Value)
 	for _, Object in Objects.Objectives do
-		Abysall.ESPLibrary:UpdateObjectColor(Object, Value)
+		Functions.UpdateESPColor(Object, Value)
 	end
 end)
 
@@ -3169,21 +3215,21 @@ Functions.RefreshDupeESP = function(Object)
 end
 
 local DupeDoorWatchers = setmetatable({}, { __mode = "k" })
+RoomResources:AddMap(DupeDoorWatchers)
 Functions.TrackDupeDoor = function(Object)
 	if not DupeDoorWatchers[Object] then
 		local function Refresh(Child)
 			if RoomProtection.Active and Child.Name == "Hidden" then Functions.RefreshDupeESP(Object) end
 		end
-		local Added = Object.ChildAdded:Connect(Refresh)
-		local Removed = Object.ChildRemoved:Connect(Refresh)
+		RoomResources:Connect(Object, Object.ChildAdded, Refresh)
+		RoomResources:Connect(Object, Object.ChildRemoved, Refresh)
 		DupeDoorWatchers[Object] = true
-		table.insert(Connections, Added)
-		table.insert(Connections, Removed)
 	end
 	Functions.RefreshDupeESP(Object)
 end
 
 local LiveEntitiesSeen = setmetatable({}, { __mode = "k" })
+RoomResources:AddMap(LiveEntitiesSeen)
 local LiveEntitiesFolder, LiveEntitiesConn = nil, nil
 
 local function LiveEntityLabel(Object)
@@ -3217,7 +3263,7 @@ local function HookLiveEntity(Object)
 	LiveEntitiesSeen[Object] = true
 	table.insert(Objects.LiveEntities, Object)
 	pcall(function()
-		Object.Destroying:Once(function()
+		RoomResources:Once(Object, Object.Destroying, function()
 			LiveEntitiesSeen[Object] = nil
 			Functions.RemoveESP(Object)
 		end)
@@ -3254,8 +3300,7 @@ local function WatchLiveEntitiesFolder()
 	for _, Descendant in ipairs(Descendants) do
 		HookLiveEntity(Descendant)
 	end
-	LiveEntitiesConn = Folder.DescendantAdded:Connect(HookLiveEntity)
-	table.insert(Connections, LiveEntitiesConn)
+	LiveEntitiesConn = RoomResources:Connect(Folder, Folder.DescendantAdded, HookLiveEntity)
 	return true
 end
 
@@ -3279,7 +3324,7 @@ OnChange("LiveEntitiesESPToggle", function(Value)
 end)
 Options.LiveEntitiesESPColor:OnChanged(function(Value)
 	for _, Object in ipairs(Objects.LiveEntities) do
-		Abysall.ESPLibrary:UpdateObjectColor(Object, Value)
+		Functions.UpdateESPColor(Object, Value)
 	end
 end)
 
@@ -3290,7 +3335,7 @@ OnChange("DoorESPToggle", function(Value)
 	end
 end)
 Options.DoorESPColor:OnChanged(function(Value)
-	for _, Object in Objects.Doors do Abysall.ESPLibrary:UpdateObjectColor(Object, Value) end
+	for _, Object in Objects.Doors do Functions.UpdateESPColor(Object, Value) end
 end)
 
 OnChange("HidingSpotESPToggle", function(Value)
@@ -3301,7 +3346,7 @@ OnChange("HidingSpotESPToggle", function(Value)
 	end
 end)
 Options.HidingSpotESPColor:OnChanged(function(Value)
-	for _, Object in Objects.HidingSpots do Abysall.ESPLibrary:UpdateObjectColor(Object, Value) end
+	for _, Object in Objects.HidingSpots do Functions.UpdateESPColor(Object, Value) end
 end)
 
 OnChange("PlayerESPToggle", function(Value)
@@ -3319,7 +3364,7 @@ end)
 Options.PlayerESPColor:OnChanged(function(Value)
 	for _, Player in Services.Players:GetPlayers() do
 		if Player.Character and Player ~= LocalPlayer then
-			Abysall.ESPLibrary:UpdateObjectColor(Player.Character, Value)
+			Functions.UpdateESPColor(Player.Character, Value)
 		end
 	end
 end)
@@ -3343,7 +3388,7 @@ OnChange("ChestESPToggle", function(Value)
 end)
 
 Options.ChestESPColor:OnChanged(function(Value)
-	for _, Object in Objects.Chests do Abysall.ESPLibrary:UpdateObjectColor(Object, Value) end
+	for _, Object in Objects.Chests do Functions.UpdateESPColor(Object, Value) end
 end)
 
 OnChange("ItemESPToggle", function(Value)
@@ -3359,7 +3404,7 @@ OnChange("ItemESPToggle", function(Value)
 	end
 end)
 Options.ItemESPColor:OnChanged(function(Value)
-	for _, Object in Objects.Items do Abysall.ESPLibrary:UpdateObjectColor(Object, Value) end
+	for _, Object in Objects.Items do Functions.UpdateESPColor(Object, Value) end
 end)
 
 OnChange("CurrencyESPToggle", function(Value)
@@ -3378,7 +3423,7 @@ OnChange("CurrencyESPToggle", function(Value)
 	end
 end)
 Options.CurrencyESPColor:OnChanged(function(Value)
-	for _, Object in Objects.Currency do Abysall.ESPLibrary:UpdateObjectColor(Object, Value) end
+	for _, Object in Objects.Currency do Functions.UpdateESPColor(Object, Value) end
 end)
 
 OnChange("EntityESPToggle", function(Value)
@@ -3412,7 +3457,7 @@ Options.EntityESPOptions:OnChanged(function(Value)
 end)
 
 Options.EntityESPColor:OnChanged(function(Value)
-	for _, Object in Objects.Entities do Abysall.ESPLibrary:UpdateObjectColor(Object, Value) end
+	for _, Object in Objects.Entities do Functions.UpdateESPColor(Object, Value) end
 end)
 
 local function MirrorShadowName()
@@ -3423,7 +3468,7 @@ local function HookMirrorShadow(Model)
 	if not Model:IsA("Model") or Model.Name ~= MirrorShadowName() then return end
 	if Toggles.MirrorShadowESPToggle and ToggleOn("MirrorShadowESPToggle") then
 		Functions.AddESP({ Object = Model, Text = "Mirror Shadow", Color = Options.EntityESPColor.Value }, false)
-		Model.Destroying:Once(function()
+		RoomResources:Once(Model, Model.Destroying, function()
 			if Abysall then Functions.RemoveESP(Model) end
 		end)
 	end
@@ -3460,7 +3505,7 @@ end)
 Options.HonchoBoxESPColor:OnChanged(function(Value)
 	if not Globals.HonchoBoxes then return end
 	for _, Entry in Globals.HonchoBoxes do
-		if Entry.Model then Abysall.ESPLibrary:UpdateObjectColor(Entry.Model, Value) end
+		if Entry.Model then Functions.UpdateESPColor(Entry.Model, Value) end
 	end
 end)
 
@@ -3471,7 +3516,7 @@ OnChange("LadderESPToggle", function(Value)
 	end
 end)
 Options.LadderESPColor:OnChanged(function(Value)
-	for _, Object in Objects.Ladders do Abysall.ESPLibrary:UpdateObjectColor(Object, Value) end
+	for _, Object in Objects.Ladders do Functions.UpdateESPColor(Object, Value) end
 end)
 
 Groupboxes.Visuals_ESP_Settings:AddToggle("ESPRainbow",     { Text = "Rainbow Effect", Default = false, Tooltip = "Makes the esp objects change colour like a rainbow." })
@@ -3566,7 +3611,7 @@ Groupboxes.Floors_Automation:AddToggle("RoomsAutoWalkSpoofFootsteps", {
 
 OnChange("RoomsAutoWalk", function()
 	for _, Object in Globals.RoomsNodesFolder:GetChildren() do
-		if Object.Name == "PathNode" then Object:Destroy() end
+		if Object.Name == "PathNode" then Functions.DestroyRoomsNode(Object) end
 	end
 end)
 Toggles.RoomsAutoWalkShowPathToggle:AddColorPicker("RoomsAutoWalkShowPathColor", { Text = "Path", Default = Color3.fromRGB(0, 255, 0), Transparency = 0 })
@@ -3601,36 +3646,48 @@ end
 
 local RoomsEntityList = { "RushMoving","AmbushMoving","BackdoorRush","A60","A120","CustomEntity","GlitchRush","GlitchAmbush" }
 Functions.RoomsAutoWalk.GetPathfindTarget = function()
+	local Room = CurrentRooms:FindFirstChild(tostring(LatestRoom.Value))
+	if not Room then return nil end
 	for _, Object in Services.Workspace:GetChildren() do
 		if table.find(RoomsEntityList, Object.Name) and Object.PrimaryPart then
 			local Y = Object.PrimaryPart.Position.Y
 			if Y > -10 and Y < 150 then
 				if Object.Name == "A60" and not ToggleOn("RoomsAutoWalkIgnoreA60") or Object.Name ~= "A60" then
-					return Functions.RoomsAutoWalk.GetNearestHidingSpot() or CurrentRooms[tostring(LatestRoom.Value)]:FindFirstChild("RoomExit")
+					return Functions.RoomsAutoWalk.GetNearestHidingSpot() or Room:FindFirstChild("RoomExit")
 				end
 			end
 		end
 	end
-	return CurrentRooms[tostring(LatestRoom.Value)]:FindFirstChild("RoomExit")
+	return Room:FindFirstChild("RoomExit")
 end
+
+local RoomNodeOwners = {}
+RoomResources:AddMap(RoomNodeOwners)
+local function DestroyRoomsNode(Node)
+	local Owner = RoomNodeOwners[Node]
+	RoomNodeOwners[Node] = nil
+	if Owner then RoomResources:ReleaseInstance(Owner, Node) else Node:Destroy() end
+end
+Functions.DestroyRoomsNode = DestroyRoomsNode
 
 Connections.RoomsAutoWalkHandler = Services.RunService.Heartbeat:Connect(function()
 	if Floor ~= "Rooms" or not ToggleOn("RoomsAutoWalk") or Globals.RoomsAutoWalkActive or not CollisionPart or LatestRoom.Value >= 1000 then return end
+	local TargetPart = Functions.RoomsAutoWalk.GetPathfindTarget()
+	if not TargetPart or not RoomResources:IsAlive(TargetPart) then return end
 	Globals.RoomsAutoWalkActive = true
+	Globals.RoomsAutoWalkOwner = TargetPart
+	RoomResources:Spawn(TargetPart, function()
+	local Path, StepConnection
+	local Ok, Err = pcall(function()
 
-	local Path = Services.PathfindingService:CreatePath({
+	Path = Services.PathfindingService:CreatePath({
 		AgentCanJump = true, AgentCanClimb = false, WaypointSpacing = 4,
 		AgentRadius = 1.5, AgentHeight = 1.5, Costs = { StuckPart = 8 }
 	})
+	RoomResources:TrackInstance(TargetPart, Path)
 
 	if ToggleOn("RoomsAutoWalkIgnoreA60") and not ToggleOn("PositionSpoof") then
 		pcall(function() Toggles.PositionSpoof:SetValue(true) end)
-	end
-
-	local TargetPart = Functions.RoomsAutoWalk.GetPathfindTarget()
-	if not TargetPart then
-		Globals.RoomsAutoWalkActive = false
-		return
 	end
 
 	local TargetPosition
@@ -3649,7 +3706,8 @@ Connections.RoomsAutoWalkHandler = Services.RunService.Heartbeat:Connect(functio
 		Character:SetAttribute("Hiding", false)
 	end
 
-	local CurrentRoom = CurrentRooms[tostring(LatestRoom.Value)]
+	local CurrentRoom = CurrentRooms:FindFirstChild(tostring(LatestRoom.Value))
+	if not CurrentRoom then return end
 	if CurrentRoom:FindFirstChild("Door") then
 		CurrentRoom.Door.Door.CanCollide = false
 	end
@@ -3661,6 +3719,9 @@ Connections.RoomsAutoWalkHandler = Services.RunService.Heartbeat:Connect(functio
 
 	Path:ComputeAsync(CollisionPart.Position, TargetPosition)
 	local Waypoints = Path:GetWaypoints()
+	RoomResources:ReleaseInstance(TargetPart, Path)
+	Path = nil
+	if not RoomResources:IsAlive(TargetPart) then return end
 
 	if #Waypoints == 0 then
 		local RoomExit = CurrentRoom:FindFirstChild("RoomExit")
@@ -3670,11 +3731,13 @@ Connections.RoomsAutoWalkHandler = Services.RunService.Heartbeat:Connect(functio
 	end
 
 	for _, Node in Globals.RoomsNodesFolder:GetChildren() do
-		if Node.Name == "PathNode" then Node:Destroy() end
+		if Node.Name == "PathNode" then DestroyRoomsNode(Node) end
 	end
 
 	for _, Waypoint in Waypoints do
 		local Block = Instance.new("Part", Globals.RoomsNodesFolder)
+		RoomResources:TrackInstance(TargetPart, Block)
+		RoomNodeOwners[Block] = TargetPart
 		Block.Transparency = ToggleOn("RoomsAutoWalkShowPathToggle") and 0.5 or 1
 		Block.Size = Vector3.one
 		Block.Position = Waypoint.Position
@@ -3688,12 +3751,12 @@ Connections.RoomsAutoWalkHandler = Services.RunService.Heartbeat:Connect(functio
 
 	local Stuck = false
 	for _, Waypoint in Waypoints do
-		if Stuck or not ToggleOn("RoomsAutoWalk") then break end
+		if Stuck or not ToggleOn("RoomsAutoWalk") or not RoomResources:IsAlive(TargetPart) then break end
 
 		local Finished = false
 		local Start = tick()
 
-		local StepConnection = Services.RunService.RenderStepped:Connect(function()
+		StepConnection = RoomResources:Connect(TargetPart, Services.RunService.RenderStepped, function()
 			if Stuck or not ToggleOn("RoomsAutoWalk") then Finished = true return end
 
 			local NewTarget = Functions.RoomsAutoWalk.GetPathfindTarget()
@@ -3714,8 +3777,11 @@ Connections.RoomsAutoWalkHandler = Services.RunService.Heartbeat:Connect(functio
 		end)
 
 		while not Finished do
+			if Unloaded or not RoomResources:IsAlive(TargetPart) then break end
 			if tick() - Start > Options.RoomsAutoWalkPathfindTimeout.Value then
 				local StuckBlock = Instance.new("Part", Globals.RoomsNodesFolder)
+				RoomResources:TrackInstance(TargetPart, StuckBlock)
+				RoomNodeOwners[StuckBlock] = TargetPart
 				StuckBlock.Transparency = 1
 				StuckBlock.Size = Vector3.one
 				StuckBlock.CFrame = Collision.CFrame
@@ -3731,22 +3797,33 @@ Connections.RoomsAutoWalkHandler = Services.RunService.Heartbeat:Connect(functio
 			task.wait()
 		end
 		StepConnection:Disconnect()
+		StepConnection = nil
 		Humanoid:MoveTo(RootPart.Position)
 	end
 
-	Globals.RoomsAutoWalkActive = false
+	end)
+	if Path then RoomResources:ReleaseInstance(TargetPart, Path) end
+	if StepConnection then StepConnection:Disconnect() end
+	if Globals.RoomsAutoWalkOwner == TargetPart then
+		Globals.RoomsAutoWalkActive, Globals.RoomsAutoWalkOwner = false, nil
+	end
+	if not Ok then warn("[Abysall] Rooms path: " .. tostring(Err):sub(1, 160)) end
+	end)
 end)
 
 Connections.RoomsHandler = CurrentRooms.ChildAdded:Connect(function(Room)
+	RoomResources:Spawn(Room, function()
 	for _, Object in Globals.RoomsNodesFolder:GetChildren() do
-		if Object.Name == "StuckPart" then Object:Destroy() end
+		if Object.Name == "StuckPart" then DestroyRoomsNode(Object) end
 	end
 
 	if Room:GetAttribute("RawName") and string.find(Room:GetAttribute("RawName"), "Eyestalk") then
         local PreviousNode = nil
+		local PathFound = false
 
 		local function CreateEyestalkNode(WaypointPos)
 			local NewNode = Instance.new("Part")
+			RoomResources:TrackInstance(Room, NewNode)
 			NewNode.Size = Vector3.one
 			NewNode.Transparency = 1
 			NewNode.Parent = Globals.SeekNodesFolder
@@ -3759,6 +3836,7 @@ Connections.RoomsHandler = CurrentRooms.ChildAdded:Connect(function(Room)
 			PreviousNode = NewNode
 
 			local NewBeam = Instance.new("Beam")
+			RoomResources:TrackInstance(Room, NewBeam)
 			NewBeam.Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, Options.ShowEyestalkPathColor.Value), ColorSequenceKeypoint.new(1, Options.ShowEyestalkPathColor.Value) })
 			NewBeam.FaceCamera = true
 			NewBeam.Width0 = 0.2
@@ -3774,33 +3852,42 @@ Connections.RoomsHandler = CurrentRooms.ChildAdded:Connect(function(Room)
 
 			local A0 = Instance.new("Attachment", NewNode)
 			local A1 = Instance.new("Attachment", PrevNode)
+			RoomResources:TrackInstance(Room, A1)
 			NewBeam.Attachment0 = A0
 			NewBeam.Attachment1 = A1
 
 			table.insert(Objects.EyestalkHighlights, NewBeam)
 		end
 
-		Room:WaitForChild("RoomEntrance", 9e9)
-		Room:WaitForChild("RoomExit", 9e9)
+		local Entrance = Room:WaitForChild("RoomEntrance", 10)
+		local Exit = Room:WaitForChild("RoomExit", 10)
+		if not Entrance or not Exit or not RoomResources:IsAlive(Room) then return end
 
-		while not Room:GetAttribute("PathFound") do
+		while RoomResources:IsAlive(Room) and not PathFound do
 			if ToggleOn("ShowEyestalkPathToggle") then
 				local EyePath = game:GetService("PathfindingService"):CreatePath({
 					AgentCanJump = false, AgentCanClimb = false, WaypointSpacing = 2, AgentRadius = 1, AgentHeight = 1
 				})
-				EyePath:ComputeAsync(RootPart.Position, Room.RoomExit.Position)
-				if EyePath.Status == Enum.PathStatus.Success then
-					Room:SetAttribute("PathFound", true)
-					for _, Waypoint in EyePath:GetWaypoints() do
+				RoomResources:TrackInstance(Room, EyePath)
+				local Ok = pcall(function() EyePath:ComputeAsync(RootPart.Position, Exit.Position) end)
+				if not RoomResources:IsAlive(Room) then RoomResources:ReleaseInstance(Room, EyePath); return end
+				if Ok and EyePath.Status == Enum.PathStatus.Success then
+					PathFound = true
+					local Waypoints = EyePath:GetWaypoints()
+					RoomResources:ReleaseInstance(Room, EyePath)
+					for _, Waypoint in Waypoints do
+						if not RoomResources:IsAlive(Room) then return end
 						CreateEyestalkNode(Waypoint.Position)
 						task.wait()
 					end
                     break
 				end
+				RoomResources:ReleaseInstance(Room, EyePath)
 			end
 			task.wait(0.25)
 		end
 	end
+	end)
 end)
 
 Groupboxes.Floors_Completion = Tabs.Floors:AddRightGroupbox("Completion")
@@ -5024,7 +5111,7 @@ Functions.HandleHidingTransparency = function(Model)
 			table.insert(Parts, Part)
 		end
 		if Part.Name == "HiddenPlayer" then
-			local HideConn = Part:GetPropertyChangedSignal("Value"):Connect(function()
+			RoomResources:Connect(Model, Part:GetPropertyChangedSignal("Value"), function()
 				for _, P in Parts do
 					if P:GetAttribute("Transparency_Old") then
 						Services.TweenService:Create(P, TweenInfo.new(0.25, Enum.EasingStyle.Linear), {
@@ -5035,18 +5122,12 @@ Functions.HandleHidingTransparency = function(Model)
 					end
 				end
 			end)
-			table.insert(Connections, HideConn)
-			Model.Destroying:Once(function()
-				HideConn:Disconnect()
-				local Pos = table.find(Connections, HideConn)
-				if Pos then table.remove(Connections, Pos) end
-			end)
 		end
 	end
 end
 
 Functions.HandleObject = function(Object)
-	if not Object.Parent then return end
+	if not RoomResources:IsAlive(Object) then return end
 	RoomProtection:Observe(Object)
 	-- Oda atamasi: eskiden her oda icin task.wait() vardi, 50+ odada obje
 	-- basina 50 frame -> kuyruk saatlerce birikiyordu. Tek geciste bak.
@@ -5083,7 +5164,7 @@ Functions.HandleObject = function(Object)
 	local Name = Object.Name
 
 	if Name == "KeyObtain" then
-		task.spawn(function()
+		RoomResources:Spawn(Object, function()
 			task.wait(0.5)
 			if Object.Parent then
 				if ToggleOn("ObjectiveESPToggle") then Functions.AddESP({ Object = Object, Text = "Door Key", Color = Options.ObjectiveESPColor.Value }, true) end
@@ -5091,7 +5172,7 @@ Functions.HandleObject = function(Object)
 			end
 		end)
 	elseif Name == "ElectricalKeyObtain" then
-		task.spawn(function()
+		RoomResources:Spawn(Object, function()
 			task.wait(0.5)
 			if Object.Parent then
 				if ToggleOn("ObjectiveESPToggle") then Functions.AddESP({ Object = Object, Text = "Electrical Key", Color = Options.ObjectiveESPColor.Value }, true) end
@@ -5099,7 +5180,7 @@ Functions.HandleObject = function(Object)
 			end
 		end)
 	elseif Name == "TimerLever" then
-		task.spawn(function()
+		RoomResources:Spawn(Object, function()
 			task.wait(0.5)
 			if Object.Parent then
 				Object:SetAttribute("AddTime", Object.TakeTimer.TextLabel.Text == "01:00" and 60 or 30)
@@ -5107,7 +5188,7 @@ Functions.HandleObject = function(Object)
 				local Main = Object:WaitForChild("Main", 10)
 				local Snd = Main and Main:WaitForChild("SoundToPlay", 10)
 				if Snd then
-					Snd.Played:Once(function()
+					RoomResources:Once(Object, Snd.Played, function()
 						Functions.RemoveESP(Object)
 						Functions.BlacklistESP(Object)
 					end)
@@ -5133,7 +5214,7 @@ Functions.HandleObject = function(Object)
 		local Sign = Object:WaitForChild("Sign", 10)
 		local CodeText = Sign and Sign:FindFirstChild("TextLabel", true) and Sign.TextLabel.Text or "?"
 		if ToggleOn("ObjectiveESPToggle") then Functions.AddESP({ Object = Object, Text = "Anchor [" .. tostring(CodeText) .. "]", Color = Options.ObjectiveESPColor.Value }, true) end
-		Object:GetAttributeChangedSignal("Activated"):Once(function()
+		RoomResources:Once(Object, Object:GetAttributeChangedSignal("Activated"), function()
 			Functions.RemoveESP(Object)
 			Functions.BlacklistESP(Object)
 		end)
@@ -5149,7 +5230,7 @@ Functions.HandleObject = function(Object)
 		local Wheel2 = Object:WaitForChild("Wheel", 10)
 		local WheelSnd = Wheel2 and Wheel2:FindFirstChild("Sound", true)
 		if WheelSnd then
-			WheelSnd.Played:Once(function()
+			RoomResources:Once(Object, WheelSnd.Played, function()
 				Object:SetAttribute("Abysall_Completed", true)
 				Functions.RemoveESP(Object)
 				if Object:FindFirstChild("Wheel") then
@@ -5173,7 +5254,7 @@ Functions.HandleObject = function(Object)
 		local LMain = Object:WaitForChild("Main", 10)
 		local LSnd = LMain and LMain:WaitForChild("SoundToPlay", 10)
 		if LSnd then
-			LSnd.Played:Once(function()
+			RoomResources:Once(Object, LSnd.Played, function()
 				Functions.RemoveESP(Object)
 				Functions.BlacklistESP(Object)
 			end)
@@ -5184,7 +5265,7 @@ Functions.HandleObject = function(Object)
 		local Lever = Object:WaitForChild("Lever", 10)
 		local AEP = Lever and Lever:WaitForChild("ActivateEventPrompt", 10)
 		if AEP then
-			AEP:GetAttributeChangedSignal("Interactions"):Once(function()
+			RoomResources:Once(Object, AEP:GetAttributeChangedSignal("Interactions"), function()
 				Functions.RemoveESP(Object)
 				Functions.BlacklistESP(Object)
 			end)
@@ -5195,14 +5276,14 @@ Functions.HandleObject = function(Object)
 		if ToggleOn("ObjectiveESPToggle") and Options.EntityESPOptions.Value["Mandrake Hole"] and Hole then Functions.AddESP({ Object = Hole, Text = "Mandrake Hole", Color = Options.EntityESPColor.Value }, true) end
 		if Hole then table.insert(Objects.Entities, Hole) end
 	elseif Name == "MinesGenerator" then
-		task.spawn(function()
+		RoomResources:Spawn(Object, function()
 			task.wait(0.75)
 			if Object.Parent then
 				if ToggleOn("ObjectiveESPToggle") then Functions.AddESP({ Object = Object, Text = "Generator", Color = Options.ObjectiveESPColor.Value }, true) end
 				local Lever = Object:WaitForChild("Lever", 10)
 				local LeverSnd = Lever and Lever:FindFirstChild("Sound", true)
 				if LeverSnd then
-					LeverSnd.Played:Once(function()
+					RoomResources:Once(Object, LeverSnd.Played, function()
 						Functions.RemoveESP(Object)
 						Functions.BlacklistESP(Object)
 					end)
@@ -5215,7 +5296,7 @@ Functions.HandleObject = function(Object)
 		local Hitbox = Object:WaitForChild("Hitbox", 10)
 		local FuseModel = Hitbox and Hitbox:FindFirstChild("FuseModel", true)
 		if FuseModel then
-			FuseModel:GetPropertyChangedSignal("LocalTransparencyModifier"):Once(function()
+			RoomResources:Once(Object, FuseModel:GetPropertyChangedSignal("LocalTransparencyModifier"), function()
 				Functions.RemoveESP(Object)
 				Functions.BlacklistESP(Object)
 			end)
@@ -5226,7 +5307,7 @@ Functions.HandleObject = function(Object)
 		local Gate = Object.Parent and Object.Parent:FindFirstChild("MinesGate")
 		local Open = Gate and Gate:FindFirstChild("Main", true) and Gate.Main:FindFirstChild("SoundOpen", true)
 		if Open then
-			Open.Played:Once(function()
+			RoomResources:Once(Object, Open.Played, function()
 				Functions.RemoveESP(Object)
 				Functions.BlacklistESP(Object)
 			end)
@@ -5238,7 +5319,7 @@ Functions.HandleObject = function(Object)
 		local Col = Gate and Gate:FindFirstChild("Collision", true)
 		local GateSound = Col and Col:FindFirstChild("Sound", true)
 		if GateSound then
-			GateSound.Played:Once(function()
+			RoomResources:Once(Object, GateSound.Played, function()
 				Functions.RemoveESP(Object)
 				Functions.BlacklistESP(Object)
 			end)
@@ -5264,6 +5345,7 @@ Functions.HandleObject = function(Object)
 
 		if #DoorParts == 2 then
 			local HighlightModel = Instance.new("Model", Object)
+			RoomResources:TrackInstance(Object, HighlightModel)
 			HighlightModel.Name = "HighlightModel"
 			Instance.new("Humanoid", HighlightModel).Name = "HighlightHumanoid"
 			HighlightModel:SetAttribute("ParentRoom", tonumber(Object.Parent.Name))
@@ -5287,6 +5369,7 @@ Functions.HandleObject = function(Object)
 			local Root = Object:WaitForChild("Door", 10)
 			if Root then
 				local HP = Instance.new("Part", Object)
+				RoomResources:TrackInstance(Object, HP)
 				HP.Transparency = 0.999
 				HP.Size = Root.Size
 				HP.CanCollide = false
@@ -5297,7 +5380,9 @@ Functions.HandleObject = function(Object)
 				HP:SetAttribute("ParentRoom", tonumber(Object.Parent.Name))
 				local W = Instance.new("WeldConstraint", HP)
 				W.Part0 = HP W.Part1 = Root W.Enabled = true
-				Instance.new("Humanoid", Object).Name = "HighlightHumanoid"
+				local HighlightHumanoid = Instance.new("Humanoid", Object)
+				HighlightHumanoid.Name = "HighlightHumanoid"
+				RoomResources:TrackInstance(Object, HighlightHumanoid)
 				table.insert(Objects.Doors, HP)
 				if ToggleOn("DoorESPToggle") then Functions.AddESP({ Object = HP, Text = "Door " .. Functions.GetDoorNumber(Object), Color = Options.DoorESPColor.Value }, true) end
 			else
@@ -5306,7 +5391,7 @@ Functions.HandleObject = function(Object)
 		end
 
 		local LastDoorFire = tick()
-		local DoorConn = Services.RunService.Heartbeat:Connect(function()
+		local DoorConn = RoomResources:Connect(Object, Services.RunService.Heartbeat, function()
 			if Object:FindFirstChild("Door") and Object:FindFirstChild("ClientOpen") then
 				if LocalPlayer:DistanceFromCharacter(Object.Door.Position) < 75
 					and tick() - LastDoorFire > 0.1
@@ -5322,27 +5407,22 @@ Functions.HandleObject = function(Object)
 		if DoorInst then
 			local OpenSound = DoorInst:WaitForChild("Open", 10)
 			if OpenSound then
-				OpenSound.Played:Once(function()
+				RoomResources:Once(Object, OpenSound.Played, function()
 					DoorConn:Disconnect()
 				end)
 			end
 		end
-		table.insert(Connections, DoorConn)
 
 	elseif Name == "PathLights" then
-		local ObjectsToHighlight = {}
-		local PLConn = Object.ChildAdded:Connect(function(Child)
-			table.insert(ObjectsToHighlight, Child)
-		end)
-		for _, Child in Object:GetChildren() do
-			table.insert(ObjectsToHighlight, Child)
-		end
-
+		local PreviousNode
+		local Highlighted = setmetatable({}, { __mode = "k" })
 		local function CreateSeekNode(Light)
-			if Light.Name ~= "SeekGuidingLight" or Light:GetAttribute("Highlighted") then return end
-			Light:SetAttribute("Highlighted", true)
+			if not RoomResources:IsAlive(Object) or not Light:IsA("BasePart")
+				or Light.Name ~= "SeekGuidingLight" or Highlighted[Light] then return end
+			Highlighted[Light] = true
 
 			local NewNode = Instance.new("Part")
+			RoomResources:TrackInstance(Object, NewNode)
 			NewNode.Size = Vector3.one
 			NewNode.Transparency = 1
 			NewNode.Parent = Globals.SeekNodesFolder
@@ -5351,10 +5431,11 @@ Functions.HandleObject = function(Object)
 			NewNode.CanCollide = false
 			NewNode.Name = "SeekLightNode"
 
-			local PrevNode2 = PreviousNode or NewNode
+			local PrevNode2 = (PreviousNode and PreviousNode.Parent) and PreviousNode or NewNode
 			PreviousNode = NewNode
 
 			local Beam = Instance.new("Beam")
+			RoomResources:TrackInstance(Object, Beam)
 			Beam.Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, Options.ShowSeekPathColor.Value), ColorSequenceKeypoint.new(1, Options.ShowSeekPathColor.Value) })
 			Beam.FaceCamera = true
 			Beam.Width0 = 0.2
@@ -5368,29 +5449,23 @@ Functions.HandleObject = function(Object)
 			Beam.Parent = Globals.SeekNodesFolder
 			local A0 = Instance.new("Attachment", NewNode)
 			local A1 = Instance.new("Attachment", PrevNode2)
+			RoomResources:TrackInstance(Object, A1)
 			Beam.Attachment0 = A0
 			Beam.Attachment1 = A1
 			table.insert(Objects.SeekHighlights, Beam)
 		end
 
-		task.spawn(function()
-			while task.wait() do
-				local Light = table.remove(ObjectsToHighlight, 1)
-				if Light then CreateSeekNode(Light) end
-			end
-		end)
-
-		table.insert(Connections, PLConn)
+		-- The source folder drives updates; no polling coroutine survives each room.
+		RoomResources:Connect(Object, Object.ChildAdded, CreateSeekNode)
+		for _, Light in ipairs(Object:GetChildren()) do CreateSeekNode(Light) end
 		table.insert(Objects.PathLights, Object)
-		Object.Destroying:Once(function() PLConn:Disconnect() end)
 	elseif Name == "SeekMovingNewClone" then
-		local Connection = Object.Destroying:Connect(function()
-			for _, Folder in pairs(Objects.PathLights) do
-				Folder:ClearAllChildren()
+		RoomResources:Once(Object, Object.Destroying, function()
+			for _, Folder in ipairs(table.clone(Objects.PathLights)) do
+				RoomResources:ClearInstances(Folder)
 			end
 			Globals.SeekNodesFolder:ClearAllChildren()
 		end)
-		table.insert(Connections, Connection)
 	elseif Name == "Bridge" then
 		for _, Child in Object:GetChildren() do
 			if Child.Name == "PlayerBarrier" and Child.Size.Y == 2.75 and (Child.Rotation.X == 0 or Child.Rotation.X == 180) then
@@ -5399,6 +5474,7 @@ Functions.HandleObject = function(Object)
 				NewBridge.Name = Abysall.ESPLibrary:GenerateRandomString()
 				NewBridge.Size = Vector3.new(NewBridge.Size.X, NewBridge.Size.Y, 11)
 				NewBridge.Parent = Object
+				RoomResources:TrackInstance(Object, NewBridge)
 				NewBridge.CanCollide = ToggleOn("BypassSeekObstructions")
 				NewBridge.Color = Color3.fromRGB(0, 255, 255)
 				NewBridge.Transparency = ToggleOn("BypassSeekObstructions") and 0 or 1
@@ -5497,7 +5573,7 @@ Functions.HandleObject = function(Object)
 	elseif ItemNames[Name] and (Object:FindFirstChild("ModulePrompt", true) or Name == "FihFlakes" or Name == "Fihflakes" or Name == "Leftovers" or Name == "Pizza" or Name == "Briefcase" or Name == "PaperPlane" or Name == "LunchBox" or Name == "Lunch Box" or Name == "PaperCup" or Name == "Paper Cup" or Name == "WaitingTicket" or Name == "Waiting Ticket" or Name == "HoneyPot" or Name == "StairwellScrapper" or Name == "StairwellBlastDoor" or Name == "GweenSodaPack" or Name == "BottleCrate" or Name == "BrokenMonitor" or Name == "JerryCan" or Name == "ObjectScanner" or Name == "PeachCobbler" or Name == "DinkyLamp" or Name == "SalvageScrap" or Name == "CoinRoll" or Name == "KeyJewelry") then
 		if ToggleOn("ItemESPToggle") then Functions.AddESP({ Object = Object, Text = ItemNames[Name], Color = Options.ItemESPColor.Value }, Object:GetAttribute("ParentRoom") ~= nil) end
 		if Name == "LotusHolder" or Name == "LotusPetalPickup" then
-			Object.Handle:GetPropertyChangedSignal("LocalTransparencyModifier"):Connect(function()
+			RoomResources:Connect(Object, Object.Handle:GetPropertyChangedSignal("LocalTransparencyModifier"), function()
 				Abysall.ESPLibrary:RemoveESP(Object)
 				Functions.BlacklistESP(Object)
 			end)
@@ -5533,8 +5609,8 @@ Functions.HandleObject = function(Object)
 		table.insert(Objects.Entities, Object)
 	elseif Name == "TriggerEventCollision" and Functions.CheckCompatability({"firetouchinterest"}) then
 		if (Floor == "Fools" or Floor == "OldHotel") and ToggleOn("RemoveSeekTrigger") then
-			task.spawn(function()
-				while Object:IsDescendantOf(game) do
+			RoomResources:Spawn(Object, function()
+				while RoomResources:IsAlive(Object) and ToggleOn("RemoveSeekTrigger") do
 					for _, Part in Object:GetChildren() do
 						if Part:IsA("BasePart") then
 							Abysall.Environment.firetouchinterest(RootPart, Part, 0)
@@ -5593,6 +5669,7 @@ Functions.HandleObject = function(Object)
 				HaltLogConn:Disconnect()
 			end
 		end)
+		RoomResources:TrackConnection(Object, HaltLogConn)
 	elseif Name == "BananaPeel" or Name == "NannerPeel" then
 		table.insert(Objects.Entities, Object)
 	elseif Name == "JeffTheKiller" then
@@ -5626,7 +5703,7 @@ Functions.HandleObject = function(Object)
 			if Floor == "Mines" then
 				for _, Part in Object:GetDescendants() do
 					if Part:IsA("BasePart") then
-						task.spawn(function()
+						RoomResources:Spawn(Object, function()
 							if Abysall.Environment.isnetworkowner(Part) then
 								Part.Position = Vector3.new(-49999, -49999, -49999)
 							end
@@ -5638,8 +5715,8 @@ Functions.HandleObject = function(Object)
 				for _, Part in Object:GetDescendants() do
 					if Part:IsA("BasePart") then
 						Part.CanCollide = false
-						task.spawn(function()
-							while Abysall.Environment.isnetworkowner(Part) do
+						RoomResources:Spawn(Object, function()
+							while RoomResources:IsAlive(Object) and ToggleOn("RemoveFigure") and Abysall.Environment.isnetworkowner(Part) do
 								Part.Position = Vector3.new(math.random(-29999,29999), math.random(-29999,29999), math.random(-29999,29999))
 								task.wait()
 							end
@@ -5665,7 +5742,7 @@ Functions.HandleObject = function(Object)
 		local Surface = Object:WaitForChild("SurfaceGui", 10)
 		local CodeLabel = Surface and Surface:FindFirstChild("Frame", true) and Surface.Frame:FindFirstChild("Code", true)
 		if CodeLabel then
-			Connections.BreakerConnection = CodeLabel:GetPropertyChangedSignal("Text"):Connect(function()
+			Connections.BreakerConnection = RoomResources:Connect(Object, CodeLabel:GetPropertyChangedSignal("Text"), function()
 				if ToggleOn("AutoBreakerBox") then
 					if not Globals.BreakerBoxStartNotified and (Floor == "Fools" or Floor == "OldHotel") then
 						Functions.Notify({ Title = "Attempting to solve the breaker box.", Body = "Please wait." })
@@ -5675,7 +5752,6 @@ Functions.HandleObject = function(Object)
 				end
 				Globals.BreakerBoxInteracted = true
 			end)
-			table.insert(Connections, Connections.BreakerConnection)
 		end
 	elseif Name == "ElevatorCar" then
 		local ElevConn = Object.DescendantAdded:Connect(function(Desc)
@@ -5684,7 +5760,7 @@ Functions.HandleObject = function(Object)
 				Globals.BreakerBoxFinishedNotified = true
 			end
 		end)
-		Object.Destroying:Once(function() ElevConn:Disconnect() end)
+		RoomResources:TrackConnection(Object, ElevConn)
 	elseif Object.ClassName == "ProximityPrompt" and not Object:GetAttribute("FakePrompt") then
 		-- Rift oyunun kendi akisini bozmamak icin hic degistirilmez.
 		if Object.Name == "RiftPrompt" or Object.Name == "StarRiftPrompt" then return end
@@ -5707,7 +5783,7 @@ Functions.HandleObject = function(Object)
 		-- duzenleniyor ve nesne yerinde kaliyor.
 		table.insert(Objects.Prompts, Object)
 	elseif Name == "Padlock" then
-		Connections.PadlockConnection = Services.RunService.Heartbeat:Connect(function()
+		local PadlockConnection = RoomResources:Connect(Object, Services.RunService.Heartbeat, function()
 			if Object.PrimaryPart then
 				local Distance = LocalPlayer:DistanceFromCharacter(Object.PrimaryPart.Position)
 				if ToggleOn("AutoUnlockPadlockToggle") then
@@ -5722,12 +5798,7 @@ Functions.HandleObject = function(Object)
 				end
 			end
 		end)
-		Object.Destroying:Once(function()
-			if Connections.PadlockConnection then
-				Connections.PadlockConnection:Disconnect()
-				Connections.PadlockConnection = nil
-			end
-		end)
+		Connections.PadlockConnection = PadlockConnection
 	end
 end
 
@@ -5780,6 +5851,11 @@ Connections.PromptAnimationFixer1 = Services.ProximityPromptService.PromptButton
 end)
 
 Globals.ObjectQueue = {}
+Globals.ProcessedObjects = setmetatable({}, { __mode = "k" })
+Globals.HandlingObjects = {}
+Globals.QueuedSet = RoomResources:AddMap(setmetatable({}, { __mode = "k" }))
+RoomResources:AddMap(Globals.ProcessedObjects)
+RoomResources:AddMap(Globals.HandlingObjects)
 -- FIFO kuyrukta # kullanilmaz: bas ilerledikce olusan deliklerde # tanimsizdir.
 Globals.QueueHead = 1
 Globals.QueueTail = 1
@@ -5805,11 +5881,11 @@ local AllowedInstances = {
 }
 
 Functions.QueueObject = function(Object)
+	if Unloaded or not RoomResources:IsAlive(Object) or Globals.ProcessedObjects[Object] then return end
 	if not AllowedInstances[Object.Name] and Object.ClassName ~= "ProximityPrompt" and Object.Parent ~= CurrentRooms and not ItemNames[Object.Name] then
 		return
 	end
 	-- Ayni objeyi iki kez kuyruga koyma (Instance'a property set edilemez)
-	Globals.QueuedSet = Globals.QueuedSet or setmetatable({}, { __mode = "k" })
 	if Globals.QueuedSet[Object] then return end
 	Globals.QueuedSet[Object] = true
 	Globals.QueueCount = (Globals.QueueCount or 0) + 1
@@ -5830,8 +5906,9 @@ Globals.Stuck = setmetatable({}, { __mode = "k" })
 -- HandleObject ayri thread'lerde calisir. Kuyrukta acik Head/Tail kullanilir;
 -- bas ilerledikce olusan deliklerde table.insert/# guvenilmez olurdu.
 Connections.QueueConnection = Services.RunService.RenderStepped:Connect(function()
-	-- Slot kapısı yok: HandleObject kendi thread'inde, sonsuza kadar
-	-- takılan bir obje pompayi durdurmamalı. Takilanlar watchdog ile loglanir.
+	if Unloaded then return end
+	-- Room-owned handlers are cancelled when their source leaves. A single
+	-- cleaner audits pending work instead of allocating a 20s timer per object.
 	local Budget = 40
 	while Globals.QueueCount > 0 and Budget > 0 do
 		Budget -= 1
@@ -5840,34 +5917,25 @@ Connections.QueueConnection = Services.RunService.RenderStepped:Connect(function
 		Globals.ObjectQueue[Globals.QueueHead] = nil
 		Globals.QueueHead += 1
 		Globals.QueueCount -= 1
-		Globals.QueueInFlight += 1
-
-		local Completed = false
-		task.spawn(function()
-			local Ok, Err = pcall(Functions.HandleObject, Object)
-			if not Ok then
-				Globals.HandleErrors += 1
-				Globals.HandleErrorLast = tostring(Err):sub(1, 200)
-			end
-			Globals.QueueInFlight -= 1
-			Globals.QueueFinished += 1
-			if Globals.QueuedSet then Globals.QueuedSet[Object] = nil end
-			Completed = true
-			if Globals.Stuck[Object] then
+		if RoomResources:IsAlive(Object) and not Globals.ProcessedObjects[Object] then
+			Globals.ProcessedObjects[Object] = true
+			Globals.HandlingObjects[Object] = tick()
+			Globals.QueueInFlight += 1
+			RoomResources:Spawn(Object, function()
+				local Ok, Err = pcall(Functions.HandleObject, Object)
+				if not Ok then
+					Globals.HandleErrors += 1
+					Globals.HandleErrorLast = tostring(Err):sub(1, 200)
+				end
+				Globals.HandlingObjects[Object] = nil
+				Globals.QueueInFlight = math.max(0, Globals.QueueInFlight - 1)
+				Globals.QueueFinished += 1
+				if Globals.QueuedSet then Globals.QueuedSet[Object] = nil end
 				Globals.Stuck[Object] = nil
-				Globals.StuckCount = math.max(0, (Globals.StuckCount or 1) - 1)
-			end
-		end)
-
-		-- Watchdog: yalnizca gercekten bitmemis ve oyunda kalan objeyi isaretle.
-		task.delay(20, function()
-			if Completed then return end
-			local Alive, Parent = pcall(function() return Object.Parent end)
-			if not Alive or Parent == nil then return end
-			Globals.Stuck[Object] = true
-			Globals.StuckCount = (Globals.StuckCount or 0) + 1
-			Globals.StuckLast = Object.Name .. " (" .. Object.ClassName .. ")"
-		end)
+			end)
+		else
+			Globals.QueuedSet[Object] = nil
+		end
 	end
 	--Bosluk birikmesin: acik aralikla sıkıştır (# delikli tabloda belirsiz)
 	if Globals.QueueHead > 2000 then
@@ -5879,6 +5947,13 @@ Connections.QueueConnection = Services.RunService.RenderStepped:Connect(function
 		Globals.QueueHead = 1
 		Globals.QueueTail = Globals.QueueCount + 1
 	end
+end)
+
+Connections.RoomQueueHandler = CurrentRooms.ChildAdded:Connect(function(Room)
+	-- Reparenting an archived room within Workspace emits no Workspace addition.
+	-- Its old lifetime has been released; initialize the returned sources again.
+	Functions.QueueObject(Room)
+	for _, Object in ipairs(Room:GetDescendants()) do Functions.QueueObject(Object) end
 end)
 
 do
@@ -6031,7 +6106,7 @@ local function AutoPlayGetToggle()
 end
 
 local function AutoPlayOn()
-	if Abysall == nil then
+	if Unloaded or getgenv().Abysall ~= Session then
 		Globals.AutoPlayRunning = false
 		return false
 	end
@@ -6128,9 +6203,9 @@ local function AutoPlayWalkTo(Position, Timeout)
 		.. " walkspeed=" .. tostring(Hum.WalkSpeed))
 	AutoPlayEnsureWalkSpeed()
 
-	local Waypoints = {}
+	local Waypoints, Path = {}, nil
 	local Computed = pcall(function()
-		local Path = Services.PathfindingService:CreatePath({
+		Path = Services.PathfindingService:CreatePath({
 			AgentCanJump = true,
 			AgentCanClimb = false,
 			WaypointSpacing = 4,
@@ -6140,6 +6215,7 @@ local function AutoPlayWalkTo(Position, Timeout)
 		Path:ComputeAsync(StartPos, Position)
 		Waypoints = Path:GetWaypoints()
 	end)
+	if Path then Path:Destroy() end
 	if not Computed or #Waypoints == 0 then
 		AutoPlayLog("path yok, dogrudan MoveTo")
 		local Ok = pcall(function() Hum:MoveTo(Position) end)
@@ -6432,7 +6508,8 @@ OnChange("AutoPlay", function(Value)
 		AutoPlayRestoreWalkSpeed()
 	end
 end)
-local PromptCooldown = {}
+local PromptCooldown = setmetatable({}, { __mode = "k" })
+RoomResources:AddMap(PromptCooldown)
 
 Functions.FirePrompt      = Abysall.Environment.fireproximityprompt
 Functions.ForceFirePrompt = Abysall.Environment.fireproximityprompt
@@ -6445,9 +6522,10 @@ if not Functions.FirePrompt then
 	Functions.ForceFirePrompt = Functions.FirePrompt
 
 	task.spawn(function()
-		while task.wait() do
+		while not Unloaded and task.wait() do
 			local Prompt = table.remove(PromptsToFire, 1)
 			if not Prompt then continue end
+			if not RoomResources:IsAlive(Prompt) then continue end
 			PromptCooldown[Prompt] = true
 
 			local OldDist   = Prompt.MaxActivationDistance
@@ -6856,13 +6934,9 @@ Connections.DroneStampedeChime = Services.Workspace.DescendantAdded:Connect(func
 			pcall(function() ParentName = (Obj.Parent and Obj.Parent.Name or ""):lower() end)
 			local Full = N .. " " .. ParentName
 			if Full:find("chime") or Full:find("bell") or Full:find("speaker") or Full:find("clock") or Full:find("stampede") or Full:find("rushhour") or Full:find("rush_hour") then
-				local Conn
-				Conn = Obj.Played:Connect(function()
+				RoomResources:Once(Obj, Obj.Played, function()
 					Functions.NotifyStampedeNow("chime")
-					pcall(function() Conn:Disconnect() end)
 				end)
-				table.insert(Connections, Conn)
-				Obj.Destroying:Once(function() pcall(function() Conn:Disconnect() end) end)
 				-- Zaten çalıyorsa direkt uyar
 				pcall(function()
 					if Obj.Playing then Functions.NotifyStampedeNow("chime") end
@@ -7136,7 +7210,7 @@ Connections.HonchoBoxWatcher = Services.Workspace.DescendantAdded:Connect(functi
 			if Entry.Model == Obj then Known = true break end
 		end
 		if not Known then table.insert(Globals.HonchoBoxes, { Model = Obj, Label = nil }) end
-		Obj.Destroying:Once(function()
+		RoomResources:Once(Obj, Obj.Destroying, function()
 			Functions.RemoveESP(Obj)
 			for I = #Globals.HonchoBoxes, 1, -1 do
 				if Globals.HonchoBoxes[I].Model == Obj then table.remove(Globals.HonchoBoxes, I) end
@@ -7164,23 +7238,12 @@ Connections.FogHandler = Services.Lighting:GetPropertyChangedSignal("FogEnd"):Co
 	end
 end)
 
-Connections.FogHandler2 = Services.Lighting.DescendantAdded:Connect(function(Object)
-	if not Object:IsA("Atmosphere") then return end
-	Object:SetAttribute("Density_Old", Object.Density)
-	if ToggleOn("RemoveCameraFog") then Object.Density = 0 end
-
-	local AtmoConn2 = Object:GetPropertyChangedSignal("Density"):Connect(function()
-		if Object.Density ~= 0 then Object:SetAttribute("Density_Old", Object.Density) end
-		if ToggleOn("RemoveCameraFog") then Object.Density = 0 end
-	end)
-	Object.Destroying:Once(function() AtmoConn2:Disconnect() end)
-	table.insert(Connections, AtmoConn2)
-	table.insert(Globals.FogInstances, Object)
-end)
+Connections.FogHandler2 = Services.Lighting.DescendantAdded:Connect(Functions.WatchFog)
 
 local RusherAliases = { Rush=true, Ambush=true, Eyes=true, Lookman=true, Blitz=true, ["A-60"]=true, ["A-120"]=true, AR0xMBUSH=true, ["RNIUSHCG=="]=true, ["Custom Entity"]=true, CustomEntity=true }
 
 local function ProcessEntitySpawn(Entity)
+	if not RoomResources:IsAlive(Entity) then return end
 	if Entity.Name == "DoorFake" or Entity.Name == "FakeDoor" then
 		Functions.TrackDupeDoor(Entity)
 		return
@@ -7203,7 +7266,7 @@ local function ProcessEntitySpawn(Entity)
 	TrackCreakModel(Entity)
 
 	local PPStart = tick()
-	while not Entity.PrimaryPart and tick() - PPStart < 10 do
+	while RoomResources:IsAlive(Entity) and not Entity.PrimaryPart and tick() - PPStart < 10 do
 		local Prefer = Entity:FindFirstChild("HumanoidRootPart") or Entity:FindFirstChild("RushNew")
 		if Prefer and Prefer:IsA("BasePart") then
 			Entity.PrimaryPart = Prefer
@@ -7214,13 +7277,14 @@ local function ProcessEntitySpawn(Entity)
 		end
 		task.wait()
 	end
+	if not RoomResources:IsAlive(Entity) then return end
 	if not Entity.PrimaryPart then
 		warn("[Abysall] entity PrimaryPart yok: " .. tostring(Entity.Name))
 		return
 	end
 	task.wait(0.1)
 
-	if not Entity.PrimaryPart or LocalPlayer:DistanceFromCharacter(Entity.PrimaryPart.Position) >= 10000 then return end
+	if not RoomResources:IsAlive(Entity) or not Entity.PrimaryPart or LocalPlayer:DistanceFromCharacter(Entity.PrimaryPart.Position) >= 10000 then return end
 
 	local Alias = EntityData.Alias
     local RealAlias = Alias
@@ -7256,7 +7320,9 @@ local function ProcessEntitySpawn(Entity)
 	end
 
 	if RusherAliases[EntityData.Alias] then
-		Instance.new("Humanoid", Entity).Name = "HighlightHumanoid"
+		local HighlightHumanoid = Instance.new("Humanoid", Entity)
+		HighlightHumanoid.Name = "HighlightHumanoid"
+		RoomResources:TrackInstance(Entity, HighlightHumanoid)
 		local Root = Entity.PrimaryPart
 		if Root then Root.Transparency = 0.999 Root.Material = Enum.Material.Plastic end
 	end
@@ -7268,20 +7334,24 @@ local function ProcessEntitySpawn(Entity)
 	end
 end
 
-Connections.EntityHandler = Services.Workspace.ChildAdded:Connect(ProcessEntitySpawn)
+local function QueueEntitySpawn(Entity)
+	RoomResources:Spawn(Entity, ProcessEntitySpawn, Entity)
+end
+Connections.EntityHandler = Services.Workspace.ChildAdded:Connect(QueueEntitySpawn)
 
 -- Bazi entity'ler Workspace altinda degil, workspace.Camera altinda spawn oluyor
 -- (orn. NoiseModel). Onlar icin Camera'yi da izlemek gerekiyor.
 local CameraContainer = Services.Workspace:FindFirstChild("Camera")
 if CameraContainer then
-	Connections.CameraEntityHandler = CameraContainer.ChildAdded:Connect(ProcessEntitySpawn)
+	Connections.CameraEntityHandler = RoomResources:Connect(CameraContainer, CameraContainer.ChildAdded, QueueEntitySpawn)
 	for _, Child in ipairs(CameraContainer:GetChildren()) do
-		task.spawn(ProcessEntitySpawn, Child)
+		QueueEntitySpawn(Child)
 	end
 end
 Connections.CameraWatcher = Services.Workspace.ChildAdded:Connect(function(Child)
 	if Child.Name == "Camera" then
-		Connections.CameraEntityHandler = Child.ChildAdded:Connect(ProcessEntitySpawn)
+		if Connections.CameraEntityHandler then Connections.CameraEntityHandler:Disconnect() end
+		Connections.CameraEntityHandler = RoomResources:Connect(Child, Child.ChildAdded, QueueEntitySpawn)
 	end
 end)
 
@@ -7293,26 +7363,64 @@ end)
 
 local LastClean = tick()
 Connections.Cleaner = Services.RunService.Heartbeat:Connect(function()
+	if Unloaded then return end
 	if tick() - LastClean <= 0.5 then return end
 	LastClean = tick()
 
-	for ArrayName, Array in Objects do
-		local I = #Array
-		while I >= 1 do
-			local Object = Array[I]
-			if Object == nil or not Object:IsDescendantOf(Services.Workspace) then
-				table.remove(Array, I)
-				local Conn = ESPConnections[Object]
-				if Conn then
-					Conn:Disconnect()
-					ESPConnections[Object] = nil
-					local Pos = table.find(Connections, Conn)
-					if Pos then table.remove(Connections, Pos) end
-				end
-			end
-			I -= 1
+	RoomResources:Sweep()
+	if Globals.RoomsAutoWalkOwner and not RoomResources:IsAlive(Globals.RoomsAutoWalkOwner) then
+		Globals.RoomsAutoWalkActive, Globals.RoomsAutoWalkOwner = false, nil
+	end
+	local function Prune(Array, Alive)
+		local Write, Length = 1, #Array
+		for Read = 1, Length do
+			local Value = Array[Read]
+			if Alive(Value) then Array[Write], Write = Value, Write + 1 end
+		end
+		for I = Write, Length do Array[I] = nil end
+	end
+	Prune(PromptsToFire, function(Prompt) return RoomResources:IsAlive(Prompt) end)
+	Prune(Globals.HonchoBoxes, function(Entry)
+		if Entry.Model and RoomResources:IsAlive(Entry.Model) then return true end
+		if Entry.Model then Functions.ForgetObjectESP(Entry.Model) end
+		return false
+	end)
+	local State = Globals.DroneStampedeState
+	for _, Name in ipairs({ "CachedClockLabels", "CachedTimeValues", "CachedArchivesClocks" }) do
+		Prune(State[Name], function(Object)
+			return Object:IsDescendantOf(game) and (not Object:IsDescendantOf(Services.Workspace) or RoomResources:IsAlive(Object))
+		end)
+	end
+	if State._DoorWarnedFor and not RoomResources:IsAlive(State._DoorWarnedFor) then State._DoorWarnedFor = nil end
+	if Globals.Minecart and not RoomResources:IsAlive(Globals.Minecart) then Globals.Minecart = nil end
+	for Name, Last in pairs(Globals._UnknownWarned or {}) do
+		if tick() - Last > 60 then Globals._UnknownWarned[Name] = nil end
+	end
+	-- Compact only the existing queue/caches, never scan or delete game rooms.
+	local Queue = {}
+	for I = Globals.QueueHead, Globals.QueueTail - 1 do
+		local Object = Globals.ObjectQueue[I]
+		if Object and RoomResources:IsAlive(Object) then
+			Queue[#Queue + 1] = Object
+		elseif Object then
+			Globals.QueuedSet[Object] = nil
 		end
 	end
+	Globals.ObjectQueue, Globals.QueueHead = Queue, 1
+	Globals.QueueCount, Globals.QueueTail = #Queue, #Queue + 1
+	local InFlight, Stuck = 0, 0
+	for Object, Started in pairs(Globals.HandlingObjects) do
+		if RoomResources:IsAlive(Object) then
+			InFlight += 1
+			if tick() - Started > 20 then
+				Stuck += 1
+				Globals.StuckLast = Object.Name .. " (" .. Object.ClassName .. ")"
+			end
+		else
+			Globals.HandlingObjects[Object], Globals.QueuedSet[Object] = nil, nil
+		end
+	end
+	Globals.QueueInFlight, Globals.StuckCount = InFlight, Stuck
 end)
 
 local LastPromptFix = tick()
@@ -7330,7 +7438,7 @@ if LocalPlayer.Character then
 	task.spawn(function() Functions.HandleCharacter(LocalPlayer.Character) end)
 end
 
-LocalPlayer.CharacterAdded:Connect(function(NewCharacter)
+Connections.CharacterAdded = LocalPlayer.CharacterAdded:Connect(function(NewCharacter)
 	if Connections.MainHandler then
 		Connections.MainHandler:Disconnect()
 		Connections.MainHandler = nil
@@ -7340,6 +7448,16 @@ LocalPlayer.CharacterAdded:Connect(function(NewCharacter)
 end)
 
 Library:OnUnload(function()
+	Unloaded = true
+	Globals.AutoPlayRunning = false
+	Globals.RoomsAutoWalkActive = false
+	ForgetRunning = false
+	if RoomResources then RoomResources:Destroy() end
+	for Object in pairs(RoomESPOptions) do Functions.RemoveESP(Object) end
+	table.clear(Globals.ObjectQueue)
+	table.clear(Globals.HandlingObjects)
+	table.clear(Globals.ProcessedObjects)
+	table.clear(PromptsToFire)
 	Globals.InfiniteItemsUnloaded = true
 	if Functions.InfiniteItems then Functions.InfiniteItems:Destroy() end
 	Functions.RestoreInfinitePromptHolds()
@@ -7369,9 +7487,7 @@ Library:OnUnload(function()
 			end
 			if Prompt.Parent then
 				pcall(function()
-					Prompt.HoldDuration = Prompt:GetAttribute("HoldDuration_Old") or Prompt.HoldDuration
-					Prompt.RequiresLineOfSight = Prompt:GetAttribute("RequiresLineOfSight_Old") or Prompt.RequiresLineOfSight
-					Prompt.MaxActivationDistance = Prompt:GetAttribute("MaxActivationDistance_Old") or Prompt.MaxActivationDistance
+					Functions.RestoreRoomPrompt(Prompt)
 				end)
 			end
 		end
@@ -7441,9 +7557,8 @@ Library:OnUnload(function()
 	Character:SetAttribute("CanJump",  OldJump)
 	Character:SetAttribute("CanSlide", OldSlide)
 
-	for _, Object in Services.Workspace:GetDescendants() do
-		task.spawn(function() Functions.RemoveESP(Object) end)
-	end
+	-- ESPLibrary:Unload disposes its own tracked objects; walking the entire
+	-- world here used to create thousands of unnecessary cleanup coroutines.
 
 	Humanoid.WalkSpeed  = Functions.GetCurrentSpeed()
 	Humanoid.JumpPower  = 5
@@ -7461,9 +7576,9 @@ Library:OnUnload(function()
 		Collision.CollisionCrouch.Position = RootPart.Position + Vector3.new(0, -0.982, 0)
 	end
 
-	CollisionClone:Destroy()
-	CollisionPartClone:Destroy()
-	Abysall.ESPLibrary:Unload()
+	if CollisionClone then CollisionClone:Destroy() end
+	if CollisionPartClone then CollisionPartClone:Destroy() end
+	Session.ESPLibrary:Unload()
 
 	if Main_Game then
 		Main_Game.fovtarget   = 70
@@ -7497,11 +7612,21 @@ Library:OnUnload(function()
 	pcall(function() getgenv().mspaint = nil end)
 	end) -- kalan temizlik bitti
 
-	pcall(function() if Abysall and Abysall.ESPLibrary then Abysall.ESPLibrary:Unload() end end)
-	getgenv().Abysall = nil
+	pcall(function() if Session.ESPLibrary then Session.ESPLibrary:Unload() end end)
+	if Container then Container:Destroy() end
+	for _, Array in pairs(Objects) do table.clear(Array) end
+	for _, Map in ipairs({ Connections, ESPConnections, RoomESPOptions, ESPBlacklist, RoomNodeOwners,
+		PartProperties, FakePrompts, DroneWalkedIntoParents, WaterParts, ForgetProcessing, ForgetNotified,
+		DupeDoorWatchers, LiveEntitiesSeen, PromptCooldown, Globals.QueuedSet, Globals.Stuck,
+		Globals.HonchoBoxes, Globals.FogInstances, Globals.FogConnections, Globals.DroneStampedeState.CachedClockLabels,
+		Globals.DroneStampedeState.CachedTimeValues, Globals.DroneStampedeState.CachedArchivesClocks }) do
+		table.clear(Map)
+	end
+	if getgenv().Abysall == Session then getgenv().Abysall = nil end
 end)
 
-while not Globals.MainUI do task.wait() end
+while not Unloaded and not Globals.MainUI do task.wait() end
+if Unloaded or getgenv().Abysall ~= Session then return end
 Abysall.Interface.ApplySettingsTab(Window)
 Abysall.Interface.ApplyAddons(Window, "doors/doors")
 Functions.Notify({ Title = "Successfully loaded in " .. math.floor((tick() - LoadStart) * 1000) / 1000 .. " seconds." , Body = "Press '" .. tostring(Options.MenuKeybind.Value) .. "' to toggle the UI."})
@@ -7509,7 +7634,7 @@ Functions.Notify({ Title = "Successfully loaded in " .. math.floor((tick() - Loa
 -- Algilama/ESP sagligi: kuyruk birikiyorsa veya islenen obje hata veriyorsa F9'a yaz
 	task.spawn(function()
 		local LastReported = 0
-		while task.wait(3) do
+		while not Unloaded and task.wait(3) do
 			local Pending = Globals.QueueCount or 0
 			local InFlight = Globals.QueueInFlight or 0
 			local Added = Globals.QueueAdded or 0

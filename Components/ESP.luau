@@ -49,13 +49,14 @@ local Workspace = CloneReference(workspace)
 local RunService = CloneReference(game:GetService("RunService"))
 local TweenService = CloneReference(game:GetService("TweenService"))
 local UserInputService = CloneReference(game:GetService("UserInputService"))
-local Debris = CloneReference(game:GetService("Debris"))
 local LocalPlayer = Players.LocalPlayer
 
+local OwnsHiddenUI = false
 local function GetHiddenUI()
 	if gethui then return gethui() end
 	local Folder = Instance.new("Folder", CoreGui)
-	Folder.Name = ("%032x"):format(math.random(0, 2^31))
+	Folder.Name = ("%032x"):format(math.random(0, 2^31 - 1))
+	OwnsHiddenUI = true
 	return Folder
 end
 
@@ -112,17 +113,55 @@ ArrowConstraint.AspectRatio = 1
 ArrowConstraint.Name = Library:GenerateRandomString()
 ArrowConstraint.Parent = ArrowTemplate
 
-local TweenInfoQuad = TweenInfo.new(0, Enum.EasingStyle.Quad)
-local function MakeTween(Instance_, Props)
+local ObjectData = {}
+local RenderConnection
+
+local function CancelTask(Thread)
+	if Thread and task.cancel then pcall(task.cancel, Thread) end
+end
+
+local function ClearTweens(Data, Target)
+	for Tween, State in pairs(Data.Tweens) do
+		if Target == nil or State.Target == Target then
+			Data.Tweens[Tween] = nil
+			if State.Connection then State.Connection:Disconnect() end
+			State.Connection, State.Target = nil, nil
+			if Tween.Cancel then Tween:Cancel() end
+			if Tween.Destroy then Tween:Destroy() end
+		end
+	end
+end
+
+local function PlayTween(Data, Instance_, Props, Completed)
 	local Info = TweenInfo.new(Library.FadeTime, Enum.EasingStyle.Quad)
-	return TweenService:Create(Instance_, Info, Props)
+	local Tween = TweenService:Create(Instance_, Info, Props)
+	local State = { Target = Instance_ }
+	Data.Tweens[Tween] = State
+	State.Connection = Tween.Completed:Once(function()
+		if Data.Tweens[Tween] ~= State then return end
+		Data.Tweens[Tween] = nil
+		if State.Connection then State.Connection:Disconnect() end
+		State.Connection, State.Target = nil, nil
+		if Tween.Destroy then Tween:Destroy() end
+		if Completed then Completed() end
+	end)
+	Tween:Play()
 end
 
-local function PlayTween(Instance_, Props)
-	MakeTween(Instance_, Props):Play()
-end
+local function DestroyObjectData(Object, ExpectedData)
+	if Object == nil then return end
+	local Data = ObjectData[Object]
+	if ExpectedData and Data ~= ExpectedData then return end
+	ObjectData[Object] = nil
+	if Data then
+		Data.Render = nil
+		local Worker, Removal = Data.Worker, Data.Removal
+		Data.Worker, Data.Removal = nil, nil
+		CancelTask(Worker)
+		CancelTask(Removal)
+		ClearTweens(Data)
+	end
 
-local function DestroyObjectData(Object)
 	local Highlight = Library.Highlights[Object]
 	if Highlight then
 		Highlight:Destroy()
@@ -166,9 +205,46 @@ local function DestroyObjectData(Object)
 	for Idx = #Library.TotalObjects, 1, -1 do
 		if Library.TotalObjects[Idx] == Object then
 			table.remove(Library.TotalObjects, Idx)
-			break
 		end
 	end
+end
+
+local function StartRenderScheduler()
+	if RenderConnection or Library.Unloaded then return end
+	local Last = 0
+	RenderConnection = RunService.Heartbeat:Connect(function(Delta)
+		Last = Last + Delta
+		local RenderFrame = Last >= 1 / Library.RenderLimit
+		if RenderFrame then Last = 0 end
+		-- Include fading entries: a removed room must not wait for its fade timer.
+		for Idx = #Library.TotalObjects, 1, -1 do
+			local Object = Library.TotalObjects[Idx]
+			local Data = ObjectData[Object]
+			if not Object.Parent or not Object:IsDescendantOf(game) then
+				DestroyObjectData(Object, Data)
+			elseif RenderFrame and Data and Data.Render and Library.ElementsEnabled[Object] == true then
+				local Ok, Err = pcall(Data.Render)
+				if ObjectData[Object] == Data then
+					if Ok then
+						Library.ErrorCount[Object] = nil
+					else
+						local N = (Library.ErrorCount[Object] or 0) + 1
+						Library.ErrorCount[Object] = N
+						if N >= 3 then
+							Library.ErrorCount[Object] = nil
+							warn("[Abysall:ESP] obje surekli hata verdi, kaldirildi: " .. tostring(Err):sub(1, 120))
+							Library:RemoveESP(Object)
+						end
+					end
+				end
+			end
+		end
+	end)
+end
+
+-- Room/instance lifecycle cleanup bypasses the ordinary visual fade.
+function Library:ForgetESP(Object)
+	DestroyObjectData(Object)
 end
 
 function Library:AddESP(Parameters)
@@ -177,14 +253,13 @@ function Library:AddESP(Parameters)
 	if not Object or Object.Parent == nil then return end
 	if not Object:IsA("BasePart") and not Object:IsA("Model") then return end
 
+	-- A re-add owns a fresh generation; dispose every resource from its old fade.
+	DestroyObjectData(Object)
+	local Data = { Tweens = {} }
+	ObjectData[Object] = Data
 	Library.ElementsEnabled[Object] = true
 	Library.TransparencyEnabled[Object] = false
-	Library.ConnectionsTable[Object] = Library.ConnectionsTable[Object] or {}
-
-	if Library.Highlights[Object] then
-		Library.Highlights[Object]:Destroy()
-		Library.Highlights[Object] = nil
-	end
+	Library.ConnectionsTable[Object] = {}
 
 	local Highlight = Instance.new("Highlight")
 	Highlight.FillTransparency = 1
@@ -223,15 +298,15 @@ function Library:AddESP(Parameters)
 	Library.Objects[Object] = Object
 	table.insert(Library.TotalObjects, Object)
 
-	PlayTween(Highlight, { FillTransparency = Library.FillTransparency })
-	PlayTween(Highlight, { OutlineTransparency = Library.OutlineTransparency })
+	PlayTween(Data, Highlight, { FillTransparency = Library.FillTransparency })
+	PlayTween(Data, Highlight, { OutlineTransparency = Library.OutlineTransparency })
 
-	local TextFadeIn = MakeTween(TextLabel, { TextTransparency = Library.TextTransparency })
-	TextFadeIn.Completed:Once(function()
-		Library.TransparencyEnabled[Object] = true
+	PlayTween(Data, TextLabel, { TextTransparency = Library.TextTransparency }, function()
+		if not Library.Unloaded and ObjectData[Object] == Data and Library.ElementsEnabled[Object] == true then
+			Library.TransparencyEnabled[Object] = true
+		end
 	end)
-	TextFadeIn:Play()
-	PlayTween(TextLabel, { TextStrokeTransparency = Library.TextOutlineTransparency })
+	PlayTween(Data, TextLabel, { TextStrokeTransparency = Library.TextOutlineTransparency })
 
 	local LineFrame = Instance.new("Frame")
 	LineFrame.Size = UDim2.new(0, 0, 0, 0)
@@ -247,20 +322,21 @@ function Library:AddESP(Parameters)
 	Stroke.Name = Library:GenerateRandomString()
 	Stroke.Parent = LineFrame
 
-	PlayTween(LineFrame, { BackgroundTransparency = 0 })
-	PlayTween(Stroke, { Transparency = 0 })
+	PlayTween(Data, LineFrame, { BackgroundTransparency = 0 })
+	PlayTween(Data, Stroke, { Transparency = 0 })
 	Library.Lines[Object] = { LineFrame, Stroke }
 
-	task.spawn(function()
-		local Last = 0
-		local MinInterval = 1 / Library.RenderLimit
+	local Worker = task.spawn(function()
+		Data.Worker = nil
+		-- A queued worker may start after its ESP was removed or the hub unloaded.
+		if Library.Unloaded or Library.ElementsEnabled[Object] ~= true
+			or ObjectData[Object] ~= Data then return end
+		if not Object.Parent then
+			DestroyObjectData(Object, Data)
+			return
+		end
 
 		local function Render()
-			if not Object or not Object:IsDescendantOf(game) then
-				Library:RemoveESP(Object)
-				return
-			end
-
 			local ObjectPos = Object:GetPivot().Position
 			local ScreenPoint, OnScreen = Camera:WorldToViewportPoint(ObjectPos)
 
@@ -282,6 +358,7 @@ function Library:AddESP(Parameters)
 
 			if not OnScreen then
 				if CachedHighlight then
+					ClearTweens(Data, CachedHighlight)
 					CachedHighlight:Destroy()
 					Library.Highlights[Object] = nil
 					CachedHighlight = nil
@@ -363,10 +440,9 @@ function Library:AddESP(Parameters)
 				if Arrow == nil and Library.ElementsEnabled[Object] == true then
 					Arrow = ArrowTemplate:Clone()
 					Arrow.Name = Library:GenerateRandomString()
-					Arrow:WaitForChild(ArrowConstraint.Name, 5)
 					Arrow.Parent = ArrowsFrame
 					Library.ArrowsTable[Object] = Arrow
-					PlayTween(Arrow, { ImageTransparency = 0 })
+					PlayTween(Data, Arrow, { ImageTransparency = 0 })
 				elseif Arrow and Library.ElementsEnabled[Object] == true then
 					if OnScreen and ScreenPoint.Z > 0 then
 						Arrow.Visible = false
@@ -391,83 +467,57 @@ function Library:AddESP(Parameters)
 			end
 		end
 
-		local Connection
-		Connection = RunService.Heartbeat:Connect(function(Delta)
-			Last = Last + Delta
-			if Last >= 1 / Library.RenderLimit then
-				Last = 0
-				if Library.ElementsEnabled[Object] ~= true then
-					Connection:Disconnect()
-					return
-				end
-				-- Tek obje hata uretiyorsa tum donguyu zehirlemesin:
-				-- 3 ust uste hata -> ESP'yi kaldir, bir kez uyar.
-				local Ok, Err = pcall(Render)
-				if Ok then
-					Library.ErrorCount[Object] = nil
-				else
-					local N = (Library.ErrorCount[Object] or 0) + 1
-					Library.ErrorCount[Object] = N
-					if N >= 3 then
-						Library.ErrorCount[Object] = nil
-						warn("[Abysall:ESP] obje surekli hata verdi, kaldirildi: " .. tostring(Err):sub(1, 120))
-						Library:RemoveESP(Object)
-					end
-				end
-			end
-		end)
-		table.insert(Library.ConnectionsTable[Object], Connection)
+		Data.Render = Render
+		StartRenderScheduler()
 	end)
+	if Data.Render == nil then Data.Worker = Worker end
 end
 
 function Library:RemoveESP(Object)
 	if Library.Unloaded == true or Library.ElementsEnabled[Object] ~= true then return end
+	if not Object.Parent then
+		DestroyObjectData(Object)
+		return
+	end
+	local Data = ObjectData[Object]
 	Library.ElementsEnabled[Object] = false
 	Library.TransparencyEnabled[Object] = false
+	Data.Render = nil
+	local Worker = Data.Worker
+	Data.Worker = nil
+	CancelTask(Worker)
+	ClearTweens(Data)
 
 	local Label = Library.Labels[Object]
 	if Label then
-		PlayTween(Label, { TextTransparency = 1 })
+		PlayTween(Data, Label, { TextTransparency = 1 })
 	end
 
 	local LineData = Library.Lines[Object]
 	if LineData then
-		if LineData[1] then PlayTween(LineData[1], { BackgroundTransparency = 1 }) end
-		if LineData[2] then PlayTween(LineData[2], { Transparency = 1 }) end
+		if LineData[1] then PlayTween(Data, LineData[1], { BackgroundTransparency = 1 }) end
+		if LineData[2] then PlayTween(Data, LineData[2], { Transparency = 1 }) end
 	end
 
 	local Highlight = Library.Highlights[Object]
 	if Highlight then
-		PlayTween(Highlight, { FillTransparency = 1 })
-		PlayTween(Highlight, { OutlineTransparency = 1 })
+		PlayTween(Data, Highlight, { FillTransparency = 1 })
+		PlayTween(Data, Highlight, { OutlineTransparency = 1 })
 	end
 
 	local Arrow = Library.ArrowsTable[Object]
 	if Arrow then
-		PlayTween(Arrow, { ImageTransparency = 1 })
+		PlayTween(Data, Arrow, { ImageTransparency = 1 })
 	end
 
-	local FadeTime = Library.FadeTime
-
-	if not Object.Parent then
-		task.delay(FadeTime + 0.05, function()
-			if Library.ElementsEnabled[Object] == false then
-				DestroyObjectData(Object)
-			end
-		end)
-	else
-		task.delay(FadeTime + 0.05, function()
-			if Library.ElementsEnabled[Object] == false then
-				DestroyObjectData(Object)
-			else
-				local ReHighlight = Library.Highlights[Object]
-				if ReHighlight then
-					PlayTween(ReHighlight, { FillTransparency = Library.FillTransparency })
-					PlayTween(ReHighlight, { OutlineTransparency = Library.OutlineTransparency })
-				end
-			end
-		end)
-	end
+	Data.Removal = task.delay(Library.FadeTime + 0.05, function()
+		Data.Removal = nil
+		if ObjectData[Object] == Data and Library.ElementsEnabled[Object] == false then
+			DestroyObjectData(Object, Data)
+		end
+	end)
+	-- The first render worker may have been cancelled before it installed the sweep.
+	StartRenderScheduler()
 end
 
 function Library:UpdateObjectText(Object, Text)
@@ -477,6 +527,12 @@ function Library:UpdateObjectText(Object, Text)
 end
 
 function Library:UpdateObjectColor(Object, Color)
+	-- AddESP supplies its own color; updates must not pre-cache inactive instances.
+	if Library.Unloaded or Library.Objects[Object] == nil then return end
+	if not Object.Parent then
+		DestroyObjectData(Object)
+		return
+	end
 	Library.ColorTable[Object] = Color
 	if Library.Labels[Object] and Library.Rainbow ~= true then
 		Library.Labels[Object].TextColor3 = Color
@@ -484,7 +540,11 @@ function Library:UpdateObjectColor(Object, Color)
 end
 
 function Library:SetColorTable(Name, Color)
-	Library.ColorTable[Name] = Color
+	if Library.Objects[Name] then
+		Library:UpdateObjectColor(Name, Color)
+	elseif not Library.Unloaded and (type(Name) == "string" or type(Name) == "number") then
+		Library.ColorTable[Name] = Color
+	end
 end
 
 function Library:SetFadeTime(Number)
@@ -583,20 +643,37 @@ function Library:SetTracerSize(Value)
 	Library.TracerSize = 0.5 * Value
 end
 
+local RainbowConnection, CameraConnection
+
 function Library:Unload()
 	if Library.Unloaded then return end
 	Library.Unloaded = true
-	for _, Object in pairs(Library.Objects) do
-		Library:RemoveESP(Object)
+	while next(ObjectData) do
+		local Object = next(ObjectData)
+		DestroyObjectData(Object)
 	end
 	for _, Conns in pairs(Library.ConnectionsTable) do
 		for _, Conn in ipairs(Conns) do
 			Conn:Disconnect()
 		end
 	end
+	for _, Values in ipairs({
+		Library.Objects, Library.TotalObjects, Library.ElementsEnabled, Library.TransparencyEnabled,
+		Library.Highlights, Library.Labels, Library.Frames, Library.Lines, Library.ArrowsTable,
+		Library.ColorTable, Library.TextTable, Library.ConnectionsTable, Library.ErrorCount,
+	}) do
+		table.clear(Values)
+	end
+	if RenderConnection then
+		RenderConnection:Disconnect()
+		RenderConnection = nil
+	end
 	RainbowConnection:Disconnect()
 	CameraConnection:Disconnect()
-	ScreenGui.Enabled = false
+	ScreenGui:Destroy()
+	ArrowTemplate:Destroy()
+	if OwnsHiddenUI then HiddenUI:Destroy() end
+	if getgenv and getgenv().ESPLibrary == Library then getgenv().ESPLibrary = nil end
 end
 
 RainbowConnection = RunService.RenderStepped:Connect(function(Delta)
