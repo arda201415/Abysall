@@ -455,6 +455,49 @@ if FinishedLoadingRoom then
 	FinishedLoadingRoom:Destroy()
 end
 
+-- Shared by manual holds, Instant Prompts and every scripted prompt path.
+Functions.IsInfiniteItemPrompt = function(Prompt)
+	if not Prompt or not Prompt.Parent or not Prompt:IsA("ProximityPrompt") then return false end
+	if Prompt.Name == "ModulePrompt" then return false end
+	if Prompt:GetAttribute("FakePrompt") then return false end
+	local Parent = Prompt.Parent
+	return Prompt.Name == "UnlockPrompt" or Prompt.Name == "SkullPrompt"
+		or Prompt.Name == "LockPrompt" or Prompt.Name == "ThingToEnable" or Prompt.Name == "FusesPrompt"
+		or Parent:GetAttribute("Locked") == true
+		or Parent.Name == "CuttableVines" or Parent.Name == "Chest_Vine" or Parent.Name == "Cellar"
+		or Parent.Name == "SkullLock" or Parent.Name == "Lock1" or Parent.Name == "Lock2"
+		or (Parent.Parent and Parent.Parent.Name == "Locker_Small_Locked" and Prompt.Name == "ActivateEventPrompt")
+end
+Functions.ApplyPromptHold = function(Prompt)
+	if not Prompt.Parent or Prompt.Name == "RiftPrompt" or Prompt.Name == "StarRiftPrompt" then return end
+	local Original = Prompt:GetAttribute("HoldDuration_Old")
+	if type(Original) ~= "number" then return end
+	local Duration = ToggleOn("InstantPrompts") and 0 or Original
+	if Functions.IsInfiniteItemPrompt(Prompt) then
+		if Functions.InfiniteItems and Functions.InfiniteItems:IsBusy() then
+			Duration = math.max(Duration, 0.15)
+		elseif ToggleOn("InfiniteItemsToggle") and Options.InfiniteItemsList then
+			for _, Selected in pairs(Options.InfiniteItemsList.Value) do
+				if Selected then
+					-- A zero hold can finish before PromptButtonHoldBegan can cancel it.
+					Duration = math.max(Duration, 0.15)
+					break
+				end
+			end
+		end
+	end
+	Prompt.HoldDuration = Duration
+end
+Functions.RefreshInfinitePromptHolds = function()
+	for _, Prompt in ipairs(Objects.Prompts) do Functions.ApplyPromptHold(Prompt) end
+end
+Functions.RestoreInfinitePromptHolds = function()
+	for _, Prompt in ipairs(Objects.Prompts) do
+		local Duration = Prompt:GetAttribute("HoldDuration_Old")
+		if type(Duration) == "number" then pcall(function() Prompt.HoldDuration = Duration end) end
+	end
+end
+
 local function GetHiddenContainer()
 	if Abysall and Abysall.Environment and Functions.CheckCompatability({"gethui"}) then
 		local Ok, Hui = pcall(function() return Abysall.Environment.gethui() end)
@@ -1782,9 +1825,7 @@ Options.PromptReachSlider:OnChanged(function(Value)
 	end
 end)
 OnChange("InstantPrompts", function(Value)
-	for _, Prompt in Objects.Prompts do
-		Prompt.HoldDuration = Value and 0 or Prompt:GetAttribute("HoldDuration_Old")
-	end
+	Functions.RefreshInfinitePromptHolds()
 end)
 OnChange("PromptClip", function(Value)
 	for _, Prompt in Objects.Prompts do
@@ -2565,7 +2606,7 @@ Groupboxes.Exploits_BypassRight:AddSlider("AntiTeleportSpeed", {
 Groupboxes.Exploits_BypassRight:AddDivider()
 Groupboxes.Exploits_BypassRight:AddToggle("InfiniteItemsToggle", {
 	Text = "Infinite Items", Default = false,
-	Tooltip = "Allows certain items to be used without draining their uses.",
+	Tooltip = "Attempts drop/use/recovery for selected tools. Server item preservation is not guaranteed; Instant Prompts keeps a short guard on locks.",
 	Disabled = not Functions.CheckCompatability({"fireproximityprompt"}),
 	DisabledTooltip = Globals.IncompatibleMessage
 })
@@ -2576,6 +2617,14 @@ Groupboxes.Exploits_BypassRight:AddDropdown("InfiniteItemsList", {
 	Disabled = not Functions.CheckCompatability({"fireproximityprompt"}),
 	DisabledTooltip = Globals.IncompatibleMessage
 })
+OnChange("InfiniteItemsToggle", function(Value)
+	if not Value and Functions.InfiniteItems then Functions.InfiniteItems:Cancel(true) end
+	Functions.RefreshInfinitePromptHolds()
+end)
+BindChange(Options.InfiniteItemsList, function()
+	if Functions.InfiniteItems then Functions.InfiniteItems:Cancel(true) end
+	Functions.RefreshInfinitePromptHolds()
+end)
 
 Groupboxes.Exploits_BypassRight:AddDivider()
 Groupboxes.Exploits_BypassRight:AddToggle("PositionSpoof", {
@@ -5645,7 +5694,7 @@ Functions.HandleObject = function(Object)
 		Object:SetAttribute("RequiresLineOfSight_Old", Object.RequiresLineOfSight)
 		Object:SetAttribute("MaxActivationDistance_Old", Object.MaxActivationDistance)
 
-		if ToggleOn("InstantPrompts")    then Object.HoldDuration = 0 end
+		Functions.ApplyPromptHold(Object)
 		if ToggleOn("PromptClip")        then Object.RequiresLineOfSight = false end
 		Object.MaxActivationDistance = Object:GetAttribute("MaxActivationDistance_Old") * Options.PromptReachSlider.Value
 
@@ -5683,6 +5732,8 @@ Functions.HandleObject = function(Object)
 end
 
 Connections.PromptAnimationFixer1 = Services.ProximityPromptService.PromptButtonHoldBegan:Connect(function(Object)
+	-- Take over before animation/item checks can yield or the original hold completes.
+	if Functions.TryInfinitePrompt and Functions.TryInfinitePrompt(Object, true) then return end
 	-- ONCEDEN sadece FakePrompt isleniyordu; klon sistemi kaldirildigi icin
 	-- artik gercek prompt'lar isleniyor.
 	if Object:GetAttribute("FakePrompt") then return end
@@ -5715,19 +5766,6 @@ Connections.PromptAnimationFixer1 = Services.ProximityPromptService.PromptButton
 	local IsToolUsePrompt = IsLockPrompt
 		or ParentName == "CuttableVines" or ParentName == "Chest_Vine" or ParentName == "Cellar"
 		or ParentName == "SkullLock" or ParentName == "Lock1" or ParentName == "Lock2"
-
-	-- Infinite Items has to take over before the hold resolves; a 0-length hold
-	-- (Instant Prompts) cannot be intercepted, so the feature stays off there.
-	if IsToolUsePrompt and Object.HoldDuration > 0
-		and ToggleOn("InfiniteItemsToggle") and not Globals.InfiniteItemsBusy
-		and type(Functions.TryInfiniteSequence) == "function"
-	then
-		local Equipped = Character and Character:FindFirstChildOfClass("Tool")
-		local ItemData = Equipped and ItemNames[Equipped.Name]
-		if ItemData and Options.InfiniteItemsList.Value[ItemData] then
-			if Functions.TryInfiniteSequence(Equipped, Object) then return end
-		end
-	end
 
 	if Tool and table.find(AnimateToolNames, Tool.Name) and Globals.UseAnimation and Globals.UseAnimationBreak then
 		Globals.UseAnimationBreak:Stop()
@@ -6454,6 +6492,16 @@ if not Functions.FirePrompt then
 	end)
 end
 
+-- Keep raw dispatch private to the sequence; automation must pass the same gate
+-- as manual holds, including executors which force HoldDuration to zero internally.
+Functions.RawFirePrompt = Functions.FirePrompt
+Functions.FirePrompt = function(Prompt, ...)
+	if Globals.InfiniteItemsUnloaded then return end
+	if Functions.TryInfinitePrompt and Functions.TryInfinitePrompt(Prompt) then return end
+	return Functions.RawFirePrompt(Prompt, ...)
+end
+Functions.ForceFirePrompt = Functions.FirePrompt
+
 local AutoInteractBlacklist = {
 	HidePrompt=true, RiftPrompt=true, StarRiftPrompt=true, ClimbPrompt=true,
 	DonatePrompt=true, DialoguePrompt=true, RevivePrompt=true, EnterPrompt=true, AnimatePrompt=true,
@@ -6576,71 +6624,57 @@ Connections.AutoInteract = Services.RunService.Heartbeat:Connect(function()
     Globals.LastAutoInteractFire = tick()
 end)
 
-Globals.InfiniteItemsBusy = false
-Globals.InfiniteItemsReplay = false
-
--- Infinite Items used to clone the lock prompt, drop the tool, then fire the real
--- prompt once the item was picked back up. The clone layer was removed in 90fa698
--- ("remove fake prompt clone hack"), which inverted that order: the interaction
--- resolves before the drop, so nothing was left to sequence and the feature died.
--- This rebuilds the same order with the real prompt: cancel the player's hold,
--- drop the tool, wait for the pickup, then replay the interaction.
-function Functions.TryInfiniteSequence(Tool, Prompt)
-	if not Tool or not Tool.Parent or not Prompt or not Prompt.Parent then return false end
-	if not Character or not Character.Parent or not RootPart or not RootPart.Parent then return false end
-	if Globals.InfiniteItemsBusy then return false end
-	local DropsFolder = Drops or Services.Workspace:FindFirstChild("Drops")
-	local DropItem = RemotesFolder and RemotesFolder:FindFirstChild("DropItem")
-	if not DropsFolder or not DropItem then return false end
-
-	Globals.InfiniteItemsBusy = true
-	local ToolName = Tool.Name
-	local WasEnabled = Prompt.Enabled
-	local DropConn
-	local Finished = false
-
-	local function Finish(Replay)
-		if Finished then return end
-		Finished = true
-		if DropConn then DropConn:Disconnect(); DropConn = nil end
-		pcall(function() Prompt.Enabled = WasEnabled end)
-		if Replay and Prompt.Parent then
-			Globals.InfiniteItemsReplay = true
-			Functions.FirePrompt(Prompt)
-			task.delay(1, function() Globals.InfiniteItemsReplay = false end)
+Functions.TryInfinitePrompt = function(Prompt, Manual)
+	local Controller = Functions.InfiniteItems
+	if Globals.InfiniteItemsUnloaded then return false end
+	if Controller and Manual and Controller:IsReplaying(Prompt) then return false end
+	if Controller and Controller:IsBusy() then
+		if Prompt and Prompt.Name == "ModulePrompt" and Drops and Prompt:IsDescendantOf(Drops) then
+			return true -- Auto Interact must not pick the tool back up before the lock resolves.
 		end
-		Globals.InfiniteItemsBusy = false
+		if Functions.IsInfiniteItemPrompt(Prompt) then
+			pcall(function() Prompt:InputHoldEnd() end)
+			return true -- Recovery still owns the lock after the toggle is turned off.
+		end
+		return false
 	end
-
-	-- Cancel the hold before it resolves; otherwise the game consumes the item
-	-- before the drop is even sent.
-	Prompt.Enabled = false
-
-	DropConn = DropsFolder.ChildAdded:Connect(function(NewTool)
-		if Finished or NewTool.Name ~= ToolName then return end
-		local Position = nil
-		if NewTool:IsA("Model") then
-			Position = NewTool:GetPivot().Position
-		elseif NewTool:IsA("BasePart") then
-			Position = NewTool.Position
-		end
-		if Position and (Position - RootPart.Position).Magnitude > 30 then return end
-		local RePick = NewTool:FindFirstChild("ModulePrompt", true)
-		if RePick then Functions.FirePrompt(RePick) end
-		task.delay(0.35, function() Finish(true) end)
-	end)
-
-	pcall(function() DropItem:FireServer(Tool) end)
-	task.delay(2, function() Finish(false) end)
+	if not ToggleOn("InfiniteItemsToggle") or not Functions.IsInfiniteItemPrompt(Prompt) then return false end
+	local EquippedCharacter = LocalPlayer.Character
+	local Equipped = EquippedCharacter and EquippedCharacter:FindFirstChildOfClass("Tool")
+	local ItemData = Equipped and ItemNames[Equipped.Name]
+	if not ItemData or not Options.InfiniteItemsList.Value[ItemData] then return false end
+	pcall(function() Prompt:InputHoldEnd() end)
+	if Controller then
+		Controller:Begin(Equipped, Prompt)
+	else
+		Library:Notify("Infinite Items is still loading; lock interaction cancelled.")
+	end
+	-- A failed preparation must not fall through to ordinary one-use consumption.
 	return true
 end
+
+-- Install the gate before this download can yield with an already visible menu.
+Functions.InfiniteItems = Abysall.RunModule(Abysall.FetchModules({
+	InfiniteItems = "https://raw.githubusercontent.com/arda201415/Abysall/refs/heads/main/Games/Doors/InfiniteItems.luau",
+}, "Preparing item interactions", 0.9, 0.9).InfiniteItems, "Doors/InfiniteItems")({
+	Workspace = Services.Workspace, RunService = Services.RunService, Player = LocalPlayer,
+	FirePrompt = Functions.RawFirePrompt,
+	RestorePrompt = Functions.ApplyPromptHold,
+	Changed = Functions.RefreshInfinitePromptHolds,
+	Enabled = function()
+		return ToggleOn("InfiniteItemsToggle") and Functions.CheckCompatability({"fireproximityprompt"})
+	end,
+	IsCurrent = (function(Session) return function() return getgenv().Abysall == Session end end)(Abysall),
+	GetDropRemote = function() return RemotesFolder and RemotesFolder:FindFirstChild("DropItem") end,
+	Notify = function(Message) Library:Notify(Message) end,
+})
 
 Connections.InfiniteItemsHandler = Services.ProximityPromptService.PromptTriggered:Connect(function(Object)
 	-- ONCEDEN sadece FakePrompt (klon) nesneleri islenirdi.
 	-- Klon/parent degistirme kaldirildigi icin artik GERCEK prompt'lar isleniyor.
 	if Object:GetAttribute("FakePrompt") then return end
 	if Object.Name == "ModulePrompt" then return end
-	if Globals.InfiniteItemsBusy then return end
+	if Functions.InfiniteItems and Functions.InfiniteItems:IsBusy() then return end
 	-- Respawn/lobby: Character can be nil, which used to error on the lookup below.
 	if not Character or not Character.Parent then return end
 
@@ -6685,13 +6719,6 @@ Connections.InfiniteItemsHandler = Services.ProximityPromptService.PromptTrigger
 		or ParentName == "CuttableVines" or ParentName == "Chest_Vine" or ParentName == "Cellar"
 		or ParentName == "SkullLock" or ParentName == "Lock1" or ParentName == "Lock2"
 
-	-- Infinite Items is sequenced from PromptButtonHoldBegan, because the hold has
-	-- to be cancelled before the interaction resolves. When the prompt we replay
-	-- comes back through here, consume the flag and do nothing else.
-	if Globals.InfiniteItemsReplay then
-		Globals.InfiniteItemsReplay = false
-		return
-	end
 end)
 
 Connections.FloorReplicatedHandler = FloorReplicated.DescendantAdded:Connect(function(Object)
@@ -7298,6 +7325,9 @@ LocalPlayer.CharacterAdded:Connect(function(NewCharacter)
 end)
 
 Library:OnUnload(function()
+	Globals.InfiniteItemsUnloaded = true
+	if Functions.InfiniteItems then Functions.InfiniteItems:Destroy() end
+	Functions.RestoreInfinitePromptHolds()
 	-- Leave later hooks installed; detach only this session's behavior.
 	DetachDoorsHooks()
 	Functions.StopVelocityManipulation()

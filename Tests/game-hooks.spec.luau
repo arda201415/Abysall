@@ -111,7 +111,11 @@ local function hookFixture(Kind, Context)
         typeof = function(Value) return Value == Context.Remote and "Instance" or type(Value) end,
         print = function() end,
         CheckCompat = function() return true end,
-        Functions = { CheckCompatability = function() return true end, StopVelocityManipulation = function() end },
+        Functions = {
+            CheckCompatability = function() return true end,
+            StopVelocityManipulation = function() end,
+            RestoreInfinitePromptHolds = function() end,
+        },
         Globals = { RoomsAutoWalkActive = true }, Humanoid = Human, Floor = "Rooms",
         Character = { GetAttribute = function() return false end },
         RootPart = { CFrame = { LookVector = "spoof" } },
