@@ -56,6 +56,10 @@ also includes game and engine allocations; a live 3–4-hour RAM comparison has 
 been performed. Current hub resource counts are available through
 `getgenv().Abysall.RoomResources:GetStats()`.
 
+DOORS **Infinite Items** checks the current `Drops` folder while waiting for a
+pickup. A successful unlock alone does not confirm preservation: the server can
+still consume the tool, and a missing drop is reported as a failure.
+
 DOORS **Velocity Manipulation** uses **V** to toggle forward movement at the
 selected speed. Both methods hold altitude while collisions are disabled;
 **Pivot** advances in small steps based on frame time. Fly, hiding, cutscenes and

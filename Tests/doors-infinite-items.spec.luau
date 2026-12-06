@@ -2,8 +2,9 @@
 -- source: Games/Doors/Main.luau
 
 -- Offline only: execute the production controller and Main's actual prompt gates.
--- Native acceptance, Triggered, server validation and native completion are separate
--- events. These fixtures exercise the protocol; they do not prove live compatibility.
+-- The modeled server separates acceptance, Triggered, consumption and completion.
+-- Its timing and ownership rules are scenarios, not a proven native-handler
+-- contract; passing these fixtures does not establish live item preservation.
 local Base, Passed, Failed = getfenv(), 0, 0
 local function check(Name, Callback)
     local Ok, Err = pcall(Callback)
@@ -121,6 +122,7 @@ local function signal(Scheduler)
         return Connection
     end
     function Signal:Fire(...)
+        if self.Suppressed then return end
         for _, Connection in ipairs(table.clone(self.Listeners)) do
             if Connection.Connected then
                 if self.Inline then Connection.Fn(...)
@@ -232,6 +234,7 @@ local function fixture()
     local function node(Class, Name, Parent) return instance(S, Class, Name, Parent) end
     F.World = node("Workspace", "Workspace")
     F.Drops = node("Folder", "Drops", F.World)
+    F.DropFolders = { F.Drops }
     F.Character = node("Model", "Character", F.World)
     F.Root = node("Part", "HumanoidRootPart", F.Character)
     F.Player = node("Player", "LocalPlayer")
@@ -248,6 +251,19 @@ local function fixture()
     F.Heartbeat, F.HoldBegan, F.Triggered = signal(S), signal(S), signal(S)
     S.Heartbeat = F.Heartbeat
     function F:Node(Class, Name, Parent) return node(Class, Name, Parent) end
+    function F:ReplaceDrops()
+        local Previous = self.World:FindFirstChild("Drops")
+        if Previous then Previous.Parent = nil end
+        self.Drops = node("Folder", "Drops", self.World)
+        table.insert(self.DropFolders, self.Drops)
+        return self.Drops
+    end
+    function F:AssertDropListeners(Current)
+        for _, Folder in ipairs(self.DropFolders) do
+            assert(Folder.ChildAdded:Count() == (Folder == Current and 1 or 0),
+                "Drop observer retained an old listener or missed its current folder")
+        end
+    end
     function F:Record(Kind, Prompt)
         local Event = { Kind = Kind, Prompt = Prompt, At = S.Now, Parent = self.Tool.Parent }
         table.insert(self.Events, Event)
@@ -261,9 +277,13 @@ local function fixture()
         return self.Tool:IsDescendantOf(self.Character) or self.Tool:IsDescendantOf(self.Backpack)
     end
     function F:Consume()
-        if not self:OwnsOriginal() then return end
+        if self.Consumed > 0 or (not self.AuthoritativeConsumption and not self:OwnsOriginal()) then return end
+        self.AuthorityConsumedWhileOwned = self:OwnsOriginal()
         self.Consumed += 1
-        self.Tool.Parent = nil
+        if self.AuthoritativeConsumption then
+            self.Tool:Destroy()
+            if self.DestroyConsumedDrop and self.DropModel then self.DropModel:Destroy() end
+        else self.Tool.Parent = nil end
         self:Record("consume", self.Lock)
     end
     function F:Confirm(Kind)
@@ -336,8 +356,8 @@ local function fixture()
             if F.OnLockStart then F.OnLockStart(F) end
             if F.LockDelay then S.Task.wait(F.LockDelay) end
             if F.LockThrows then error("native lock failed") end
-            -- Native unlock rejects an absent original Tool. Rejection emits no
-            -- Triggered event and schedules no server acknowledgement.
+            -- This simulated native handler rejects an absent original Tool.
+            -- Rejection emits no Triggered event or server acknowledgement.
             if F.Tool.Parent ~= F.Character or F.Player.Character ~= F.Character then
                 F.LockRejects += 1
                 F.LockReturns += 1
@@ -349,7 +369,8 @@ local function fixture()
             if F.ServerAck then
                 local function Validate()
                     F.ServerChecks += 1
-                    -- Early drop cancels consumption; premature pickup permits it.
+                    -- The default scenario consumes only local inventory. The
+                    -- authority scenario consumes even after local detachment.
                     F:Consume()
                     F:Confirm(F.Confirmation)
                 end
@@ -383,7 +404,10 @@ local function fixture()
         F:Record("drop", F.Lock)
         F:Require(F.Tool.Parent == F.Character, "Drop was requested after the original Tool left Character")
         F:Require(F.TriggerEmits > 0, "Drop preceded the native Triggered event")
-        F:Require(F.Drops.ChildAdded:Count() == 1, "Drop listener was installed after FireServer")
+        local CurrentDrops = F.World:FindFirstChild("Drops")
+        F:Require(CurrentDrops ~= nil and CurrentDrops.ChildAdded:Count() == 1,
+            "Drop listener was installed after FireServer")
+        F:AssertDropListeners(CurrentDrops)
         if F.OnDrop then F.OnDrop(F) else
             F.Tool.Parent = nil
             F.DropModel, F.Pickup = F:MakeDrop()
@@ -428,6 +452,7 @@ local function fixture()
         Connections = {}, FakePrompts = {}, task = S.Task, Floor = "Hotel",
         Abysall = F.Session, getgenv = function() return F.GameGlobals end,
         Services = {
+            Workspace = F.World,
             ProximityPromptService = { PromptButtonHoldBegan = F.HoldBegan, PromptTriggered = F.Triggered },
             Lighting = { FogEnd = 100 },
         },
@@ -473,7 +498,7 @@ local function fixture()
     function F:AssertIdle()
         assert(not self.Controller:IsBusy(), "Controller kept its busy state")
         assert(self.Controller.Replaying == nil, "Replay guard leaked after the sequence")
-        assert(self.Drops.ChildAdded:Count() == 0, "Drop listener leaked")
+        self:AssertDropListeners(nil)
         assert(self.Lock.Triggered:Count() == 0, "Native-use listener leaked")
         local Resolved = self.LockHost:GetAttribute("Locked") == false or self.LockHost:GetAttribute("Opened") == true
             or not self.Lock:IsDescendantOf(self.World)
@@ -502,6 +527,14 @@ local function fixture()
             if Event.Kind == "pickup-start" then SawPickup = true end
             assert(not (SawPickup and Event.Kind == "native-start"), "Native unlock was replayed after pickup")
         end
+    end
+    function F:AssertPickupGated(Prompt)
+        for _, Route in ipairs({ "FirePrompt", "ForceFirePrompt", "TriggerPrompt" }) do
+            self.Functions[Route](Prompt)
+        end
+        self.HoldBegan:Fire(Prompt)
+        self:Settle()
+        assert(self.PickupStarts == 0, "Main dispatched pickup while the current Drops folder was controller-owned")
     end
     function F:AssertSuccess()
         self:AssertIdle()
@@ -1346,6 +1379,483 @@ check("the exact original Tool can be reparented into Drops and recovered", func
     assert(F.Tool.Parent == F.Drops and F.Controller.Active.Drop == F.Tool)
     complete(F)
     assert(F.Returned == F.Tool and F.Tool.Parent == F.Backpack)
+end)
+
+check("Heartbeat discovers a missed ChildAdded root and waits for late parts, prompt and ID", function()
+    local F = pendingFixture()
+    F.Drops.ChildAdded.Suppressed = true
+    F.OnDrop = function()
+        F.Tool.Parent = nil
+        F.DropModel = F:MakeDrop({ ID = "replication-pending", NoPart = true, NoPrompt = true })
+    end
+    F:Start()
+    F:Advance(0.4)
+    assert(F.Controller.Active.Drop == nil and F.PickupStarts == 0)
+    local Part = F:Node("Part", "Handle", F.DropModel)
+    Part.Position = vector(4)
+    F:Advance(0.4)
+    assert(F.Controller.Active.Drop == nil, "Incomplete root bypassed its missing pickup prompt")
+    F.Pickup = F:Node("ProximityPrompt", "ModulePrompt", Part)
+    F:Advance(0.4)
+    assert(F.Controller.Active.Drop == nil, "Late prompt bypassed a conflicting ID")
+    F.DropModel:SetAttribute("ID", F.Tool:GetAttribute("ID"))
+    F:Settle()
+    assert(F.Controller.Active.Drop == F.DropModel, "Polling never discovered the undelivered root event")
+    complete(F)
+end)
+
+check("Drops replacement during native hold snapshots the live folder at Triggered", function()
+    local F = pendingFixture()
+    local Known, KnownPickup = F:MakeDrop({ ID = false })
+    local OriginalFolder = F.Drops
+    F.LockDelay = 0.8
+    F.OnDrop = function()
+        F.Tool.Parent = nil
+        -- This root was known at Begin, but was absent from the live folder's
+        -- request-time snapshot. Moving it now must not make it a fresh drop.
+        Known.Parent = F.Drops
+        F.DropModel, F.Pickup = F:MakeDrop({ ID = false })
+    end
+    F:Start()
+    assert(F.LockStarts == 1 and F.DropCalls == 0)
+    F:Advance(0.2)
+    F:ReplaceDrops()
+    local Existing, ExistingPickup = F:MakeDrop()
+    assert(F.Environment.Drops == OriginalFolder, "Fixture stopped exercising Main's stale cached Drops reference")
+    F:Advance(0.6)
+    assert(F.DropCalls == 1 and F.Controller.Active.Drop == F.DropModel,
+        "Request used the Begin-time folder or adopted an entry present before Triggered")
+    F:AssertDropListeners(F.Drops)
+    complete(F)
+    assert(Known.Parent == F.Drops and KnownPickup.Enabled and Existing.Parent == F.Drops and ExistingPickup.Enabled,
+        "A pre-request item was picked up or had its prompt changed")
+    assert(F.Controller.LastResult.DropsFolderChanges == 0,
+        "Pre-request replacement was counted as a post-request folder change")
+end)
+
+for _, Identity in ipairs({ "original Tool without ID", "normalized exact ID" }) do
+    check("a pending drop recovers in replacement Drops by " .. Identity, function()
+        local F = pendingFixture()
+        F.Tool:SetAttribute("ID", if Identity == "normalized exact ID" then 742 else nil)
+        F.OnDrop = function() F.Tool.Parent = nil end
+        F:Start()
+        local OriginalFolder = F.Drops
+        F:Advance(0.4)
+        F:ReplaceDrops()
+        if Identity == "original Tool without ID" then
+            local Part = F:Node("Part", "Handle", F.Tool)
+            Part.Position = vector(4)
+            F.DropModel, F.Pickup = F.Tool, F:Node("ProximityPrompt", "ModulePrompt", Part)
+            F.Tool.Parent = F.Drops
+        else F.DropModel, F.Pickup = F:MakeDrop({ ID = "742" }) end
+        -- No listener existed in this folder when the root appeared.
+        F:Settle()
+        assert(F.Controller.Active.Drop == F.DropModel and not F.Pickup.Enabled,
+            "Strong identity in the current folder did not confirm the pending request")
+        assert(F.Environment.Drops == OriginalFolder)
+        F:AssertDropListeners(F.Drops)
+        F:AssertPickupGated(F.Pickup)
+        complete(F)
+        local Result = F.Controller.LastResult
+        assert(Result.DropRequested and Result.DropObserved and Result.DropsFolderChanges == 1)
+        F.Options.AutoInteractIgnoreList.Value["Dropped Items"] = true
+        local Ignored, IgnoredPickup = F:MakeDrop({ Name = "SkeletonKey", ID = "unrelated" })
+        F.Functions.TriggerPrompt(IgnoredPickup)
+        assert(F.PickupStarts == 1 and Ignored.Parent == F.Drops and IgnoredPickup.Enabled,
+            "Main's idle Auto Interact ignore used its cached old Drops folder")
+    end)
+end
+
+for _, Case in ipairs({
+    { Label = "name-only root without ID", ID = false, Reason = "identity" },
+    { Label = "explicit wrong-ID root", ID = "someone-else", Reason = "ID conflicts" },
+}) do
+    check("replacement Drops rejects a fresh " .. Case.Label, function()
+        local F = pendingFixture()
+        F.OnDrop = function() F.Tool.Parent = nil end
+        F:Start()
+        local State, Deadline = F.Controller.Active, F.Controller.Active.Deadline
+        F:Advance(0.5)
+        F:ReplaceDrops()
+        F.DropModel, F.Pickup = F:MakeDrop({ ID = Case.ID })
+        F:Settle()
+        assert(State.Phase == "dropping" and State.Deadline == Deadline and State.Drop == nil)
+        F:Confirm()
+        F:Advance(2.5)
+        F:AssertIdle()
+        F:AssertDropReason(Case.Reason)
+        if Case.ID == false then F:AssertWarning("changed") end
+        F:AssertResult(true, true, false, false)
+        assert(F.DropCalls == 1 and F.PickupStarts == 0 and F.Pickup.Enabled and F.DropModel.Parent == F.Drops)
+        F:Advance(20)
+        F:AssertSingleDispatch()
+    end)
+end
+
+check("pre-request roots moved to replacement Drops stay excluded with exact and missing IDs", function()
+    local F = pendingFixture()
+    local OldExact, ExactPickup = F:MakeDrop()
+    local OldMissing, MissingPickup = F:MakeDrop({ ID = false })
+    F.OnDrop = function() F.Tool.Parent = nil end
+    F:Start()
+    F:ReplaceDrops()
+    OldExact.Parent, OldMissing.Parent = F.Drops, F.Drops
+    F:Settle()
+    F:Confirm()
+    F:Advance(3)
+    F:AssertIdle()
+    F:AssertResult(true, true, false, false)
+    assert(F.PickupStarts == 0 and ExactPickup.Enabled and MissingPickup.Enabled,
+        "Folder movement made a known old item eligible for pickup")
+    assert(OldExact.Parent == F.Drops and OldMissing.Parent == F.Drops and F.Returned == nil)
+    F:AssertSingleDispatch()
+end)
+
+check("a deferred ChildAdded callback from detached Drops cannot poison current candidates", function()
+    local F = pendingFixture()
+    local OldRoot, OldPickup
+    F.Drops.ChildAdded.Deferred = true
+    F.OnDrop = function()
+        F.Tool.Parent = nil
+        OldRoot, OldPickup = F:MakeDrop({ ID = false })
+        F:ReplaceDrops()
+        F.Controller:Step() -- Disconnect the old folder before its queued callback gets a turn.
+        assert(F.Controller.Active.Candidates[OldRoot] == nil)
+    end
+    F:Start()
+    assert(F.Controller.Active.Candidates[OldRoot] == nil,
+        "An already queued callback reinserted a root from its detached folder")
+    F:AssertDropListeners(F.Drops)
+    F.DropModel, F.Pickup = F:MakeDrop()
+    F:Settle()
+    assert(F.Controller.Active.Drop == F.DropModel and OldPickup.Enabled)
+    complete(F)
+    assert(OldRoot.Parent ~= F.Drops and OldPickup.Enabled)
+end)
+
+check("a missing Drops folder detaches its listener and can resume a pending request", function()
+    local F = pendingFixture()
+    F.OnDrop = function() F.Tool.Parent = nil end
+    F:Start()
+    local State, Deadline = F.Controller.Active, F.Controller.Active.Deadline
+    F.Drops.Parent = nil
+    F:Advance(0.6)
+    F:AssertDropListeners(nil)
+    assert(State.Phase == "dropping" and State.Deadline == Deadline and F.DropCalls == 1)
+    F:ReplaceDrops()
+    F.DropModel, F.Pickup = F:MakeDrop()
+    F:Settle()
+    assert(F.Controller.Active.Drop == F.DropModel and F.PickupStarts == 0)
+    F:AssertDropListeners(F.Drops)
+    F:AssertPickupGated(F.Pickup)
+    complete(F)
+    assert(F.Controller.LastResult.DropsFolderChanges == 2)
+end)
+
+check("departed candidates are pruned and folder churn cannot extend the drop deadline", function()
+    local F = pendingFixture()
+    F.OnDrop = function() F.Tool.Parent = nil end
+    F:Start()
+    local State, Deadline = F.Controller.Active, F.Controller.Active.Deadline
+    for _ = 1, 3 do
+        local Departed = F:MakeDrop({ Name = "SkeletonKey" })
+        Departed:Destroy()
+        F:Advance(0.8)
+        assert(State.Candidates[Departed] == nil, "Departed roots accumulated in the candidate set")
+        F:ReplaceDrops()
+        F:Settle()
+        assert(State.Phase == "dropping" and State.Deadline == Deadline,
+            "Folder reconciliation restarted the accepted drop deadline")
+        F:AssertDropListeners(F.Drops)
+    end
+    F:Advance(0.59)
+    assert(F.Controller:IsBusy() and F.DropCalls == 1)
+    F:Advance(0.02)
+    F:AssertIdle()
+    F:AssertDropReason("changed")
+    F:Advance(20)
+    F:AssertSingleDispatch()
+    assert(F.DropCalls == 1 and F.PickupStarts == 0)
+end)
+
+check("a selected exact-ID root moved to new Drops still waits for native completion and unlock", function()
+    local F = pendingFixture()
+    F.AfterTriggerDelay = 0.8
+    F:Start()
+    local State, Deadline = F.Controller.Active, F.Controller.Active.Deadline
+    assert(State.Drop == F.DropModel and not F.Pickup.Enabled)
+    F:ReplaceDrops()
+    F.DropModel.Parent = F.Drops
+    F:Advance(0.2)
+    assert(State.Deadline == Deadline and State.Phase == "confirming" and F.PickupStarts == 0,
+        "Folder movement bypassed the unresolved lock")
+    F:AssertDropListeners(F.Drops)
+    F:Confirm()
+    F:Advance(0.4)
+    assert(F.LockReturns == 0 and F.PickupStarts == 0 and State.Phase == "confirming",
+        "Observed unlock bypassed the pending native use after folder movement")
+    F:Advance(0.2)
+    F:AssertSuccess()
+    F:Advance(20)
+    F:AssertSingleDispatch()
+end)
+
+check("selected drops refuse missing or conflicting identity after a folder switch", function()
+    for _, Mode in ipairs({ "moved missing-ID root", "new wrong-ID clone" }) do
+        local F = pendingFixture()
+        F.OnDrop = function()
+            F.Tool.Parent = nil
+            local ID = if Mode == "moved missing-ID root" then false else "requested-item"
+            F.DropModel, F.Pickup = F:MakeDrop({ ID = ID })
+        end
+        F:Start()
+        local Selected, SelectedPickup = F.DropModel, F.Pickup
+        assert(F.Controller.Active.Drop == Selected and not SelectedPickup.Enabled)
+        F:ReplaceDrops()
+        local Clone, ClonePickup
+        if Mode == "moved missing-ID root" then Selected.Parent = F.Drops
+        else Clone, ClonePickup = F:MakeDrop({ ID = "someone-else" }) end
+        F:Settle()
+        F:Confirm()
+        F:Settle()
+        F:Advance(7)
+        F:AssertIdle()
+        F:AssertResult(true, true, false, false)
+        assert(F.PickupStarts == 0 and SelectedPickup.Enabled and F.Returned == nil,
+            "Selected drop silently changed identity: " .. Mode)
+        if Clone then assert(Clone.Parent == F.Drops and ClonePickup.Enabled) end
+        F:AssertSingleDispatch()
+    end
+end)
+
+for _, Timing in ipairs({ "before confirmation", "before deferred pickup" }) do
+    check("selected exact-ID replacement recovers once " .. Timing, function()
+        local F = pendingFixture()
+        F:Start()
+        local State, Selected, SelectedPickup = F.Controller.Active, F.DropModel, F.Pickup
+        if Timing == "before deferred pickup" then
+            F:Confirm()
+            F.Controller:Step()
+            assert(State.Phase == "recovering" and State.PickupSent and F.PickupStarts == 0)
+        end
+        local Deadline = State.Deadline
+        F:ReplaceDrops()
+        Selected:Destroy()
+        F.DropModel, F.Pickup = F:MakeDrop()
+        if Timing == "before confirmation" then
+            F:Settle()
+            assert(State.Phase == "confirming" and State.Deadline == Deadline and F.PickupStarts == 0)
+            F:Confirm()
+        end
+        F:Settle()
+        F:AssertSuccess()
+        assert(State.Deadline == (Timing == "before confirmation" and F.Scheduler.Now + 3 or Deadline),
+            "Folder selection restarted the recovery timeout")
+        assert(State.Drop == F.DropModel and SelectedPickup.Enabled and F.Pickup.Enabled,
+            "Replacement recovery left the old or current pickup disabled")
+        F:AssertDropListeners(nil)
+        F:Advance(20)
+        F:AssertSingleDispatch()
+    end)
+end
+
+for _, Restored in ipairs({ "same folder", "replacement folder", "never" }) do
+    check("queued pickup tolerates a missing Drops folder: " .. Restored, function()
+        local F = pendingFixture()
+        F:Start()
+        F:Confirm()
+        F.Controller:Step()
+        local State, OriginalFolder, Selected = F.Controller.Active, F.Drops, F.DropModel
+        local Deadline = State.Deadline
+        assert(State.PickupSent and F.PickupStarts == 0)
+        OriginalFolder.Parent = nil
+        F:Settle()
+        assert(F.Controller.Active == State and not State.PickupSent and State.Deadline == Deadline,
+            "Temporary folder removal ended recovery or changed its deadline")
+        F:AssertDropListeners(nil)
+        F:Advance(1)
+        assert(F.PickupStarts == 0 and F.Controller.Active == State)
+        if Restored == "same folder" then
+            OriginalFolder.Parent = F.World
+        elseif Restored == "replacement folder" then
+            F:ReplaceDrops()
+            Selected.Parent = F.Drops
+        end
+        if Restored == "never" then
+            F:Advance(1.99)
+            assert(F.Controller:IsBusy() and State.Deadline == Deadline)
+            F:Advance(0.02)
+            F:AssertIdle()
+            F:AssertResult(true, true, false, false)
+            F:AssertWarning("folder changed")
+            assert(F.PickupStarts == 0 and F.Pickup.Enabled)
+        else
+            F:Settle()
+            F:AssertSuccess()
+            assert(State.Deadline == Deadline and F.PickupCalls == 1)
+        end
+        F:Advance(20)
+        F:AssertDropListeners(nil)
+        F:AssertSingleDispatch()
+    end)
+end
+
+check("a yielding native pickup is never replayed for a replacement folder", function()
+    local F = pendingFixture()
+    F.PickupDelay = 0.8
+    F:Start()
+    F:Confirm()
+    F:Settle()
+    assert(F.PickupStarts == 1 and F.PickupCalls == 0)
+    local Selected, SelectedPickup = F.DropModel, F.Pickup
+    F:ReplaceDrops()
+    local Clone, ClonePickup = F:MakeDrop()
+    F:Advance(0.4)
+    assert(F.PickupStarts == 1 and F.PickupCalls == 0 and F.Controller:IsBusy())
+    F:Advance(0.4)
+    F:AssertSuccess()
+    assert(SelectedPickup.Enabled and ClonePickup.Enabled and Clone.Parent == F.Drops)
+    assert(Selected.Parent == nil, "Fixture did not complete the original pickup")
+    F:Advance(20)
+    F:AssertSingleDispatch()
+end)
+
+check("missing Drops is revalidated before deferred use and again after a native hold", function()
+    for _, Timing in ipairs({ "deferred use", "native hold" }) do
+        local F = pendingFixture()
+        if Timing == "native hold" then F.LockDelay = 0.5 end
+        assert(F:Begin())
+        if Timing == "native hold" then F:Settle() end
+        F.Drops.Parent = nil
+        F:Advance(0.5)
+        F:AssertIdle()
+        F:AssertPreserved()
+        F:AssertWarning("folder unavailable")
+        F:AssertResult(Timing == "native hold", false, true, false)
+        assert(F.LockStarts == (Timing == "native hold" and 1 or 0) and F.DropCalls == 0 and F.PickupStarts == 0)
+        F:ReplaceDrops()
+        F:EmitTrigger(F.Player)
+        F:Advance(20)
+        F:AssertSingleDispatch()
+        assert(F.DropCalls == 0)
+    end
+end)
+
+for _, Timing in ipairs({ "Begin", "deferred native use", "Triggered" }) do
+    check("CannotDrop prevents extra use or drop at " .. Timing, function()
+        local F = pendingFixture()
+        if Timing == "Begin" then
+            F.Tool:SetAttribute("CannotDrop", true)
+            assert(not F:Begin(), "CannotDrop was accepted at Begin")
+        else
+            if Timing == "Triggered" then
+                F.OnLockStart = function() F.Tool:SetAttribute("CannotDrop", true) end
+            end
+            assert(F:Begin())
+            if Timing == "deferred native use" then F.Tool:SetAttribute("CannotDrop", true) end
+        end
+        F:Settle()
+        F:AssertIdle()
+        F:AssertPreserved()
+        F:AssertWarning(Timing == "Triggered" and "undroppable during use" or "cannot be dropped")
+        assert(F.LockStarts == (Timing == "Triggered" and 1 or 0) and F.DropCalls == 0 and F.PickupStarts == 0)
+        if Timing ~= "Begin" then F:AssertResult(Timing == "Triggered", false, true, false) end
+        F:EmitTrigger(F.Player)
+        F:Advance(20)
+        F:AssertSingleDispatch()
+        assert(F.DropCalls == 0)
+    end)
+end
+
+check("a silently refused drop reports the opened lock and consumed unrecovered item", function()
+    local F = fixture()
+    local Existing, ExistingPickup = F:MakeDrop()
+    local Other, OtherPickup = F:MakeDrop({ ID = false })
+    F.OnDrop = function() end -- Server refuses the request: no detach and no manufactured root.
+    F:Start()
+    F:Advance(0.2)
+    assert(F.Consumed == 1 and F.ServerAcks == 1 and not F.Lock.Enabled and F.Tool.Parent == nil)
+    F:Advance(2.8)
+    F:AssertIdle()
+    F:AssertDropReason("no new drop replicated")
+    F:AssertWarning("lock opened")
+    F:AssertWarning("not recovered")
+    local Result = F:AssertResult(true, true, false, false)
+    assert(Result.DropRequested and not Result.DropObserved and Result.DropsFolderChanges == 0
+        and Result.Message ~= nil, "Silent refusal lost its observed failure diagnostics")
+    assert(F.DropCalls == 1 and F.PickupStarts == 0 and F.Returned == nil)
+    assert(Existing.Parent == F.Drops and Other.Parent == F.Drops and ExistingPickup.Enabled and OtherPickup.Enabled,
+        "An unrelated world pickup concealed the silently refused drop")
+    assert(not pcall(function() F:Recover() end), "Consumed item was fabricated by the fixture")
+    F:Advance(20)
+    F:AssertSingleDispatch()
+end)
+
+for _, Timing in ipairs({ "before local detachment", "after local detachment" }) do
+    check("authoritative consumption " .. Timing .. " fails preservation despite an available pickup", function()
+        local F = fixture()
+        F.AuthoritativeConsumption = true
+        F.OnDrop = function()
+            F.DropModel, F.Pickup = F:MakeDrop()
+            if Timing == "before local detachment" then F:Consume() end
+            F.Tool.Parent = nil
+        end
+        F.OnPickup = function()
+            assert(F.Consumed == 1 and F.Tool.Parent == nil, "Pickup preceded modeled authoritative consumption")
+            -- A replicated pickup prompt can outlive the item. This authority
+            -- refuses to return a consumed Tool; no replacement is manufactured.
+        end
+        F:Start()
+        F:Advance(0.2)
+        assert(F.Consumed == 1 and F.ServerAcks == 1 and F.PickupCalls == 1 and F.Tool.Parent == nil)
+        assert(F.AuthorityConsumedWhileOwned == (Timing == "before local detachment"),
+            "Authority scenario did not cross the intended local ownership boundary")
+        F:Advance(3.1)
+        F:AssertIdle()
+        F:AssertWarning("pickup was not confirmed")
+        F:AssertResult(true, true, false, false)
+        assert(F.Returned == nil and not pcall(function() F:Recover(true) end),
+            "Authority consumption was hidden by a fabricated inventory Tool")
+        F:Advance(20)
+        F:AssertSingleDispatch()
+    end)
+end
+
+check("folder observers release every old subscription on Main unload and supersession", function()
+    for _, Stop in ipairs({ "unload", "supersession" }) do
+        local F = mainFixture()
+        F.ServerAck = false
+        F.OnDrop = function() F.Tool.Parent = nil end
+        F:Start()
+        local State, Deadline = F.Controller.Active, F.Controller.Active.Deadline
+        F:ReplaceDrops()
+        F:Advance(0.4)
+        F:AssertDropListeners(F.Drops)
+        if Stop == "unload" then
+            F:Unload()
+            assert(F.Controller.Active == State and State.Deadline == Deadline)
+            F:ReplaceDrops()
+            F.DropModel, F.Pickup = F:MakeDrop()
+        else
+            F.Drops.ChildAdded.Deferred = true
+            F.DropModel, F.Pickup = F:MakeDrop()
+            F.GameGlobals.Abysall = {}
+        end
+        F:Settle()
+        F:AssertIdle()
+        assert(F.Controller.Destroyed and F.Heartbeat:Count() == 0)
+        if Stop == "unload" then
+            F:AssertPreserved()
+            assert(F.PickupCalls == 1 and F.Tool.Parent == F.Backpack)
+        else
+            assert(F.PickupStarts == 0 and F.DropModel.Parent == F.Drops and F.Pickup.Enabled,
+                "A stale folder callback recovered into the replacement session")
+        end
+        F:Advance(20)
+        F:AssertDropListeners(nil)
+        F:AssertSingleDispatch()
+        assert(F.Scheduler:Pending() == 0)
+    end
 end)
 
 for _, Case in ipairs({

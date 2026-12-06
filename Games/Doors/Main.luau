@@ -6624,7 +6624,8 @@ Functions.TriggerPrompt = function(Prompt)
 		or (Prompt.Parent.Name == "ElectricalKeyObtain" and Functions.HasItem("KeyElectrical"))
 	then return end
 
-	if Prompt:IsDescendantOf(Drops) and Options.AutoInteractIgnoreList.Value["Dropped Items"] then return end
+	local CurrentDrops = Services.Workspace:FindFirstChild("Drops")
+	if CurrentDrops and Prompt:IsDescendantOf(CurrentDrops) and Options.AutoInteractIgnoreList.Value["Dropped Items"] then return end
 	if Prompt.Parent.Name == "TrackLever" then return end
 	if Prompt.Name == "ActivateEventPrompt" and (Prompt.ActionText == "Close"
 		or Prompt.Parent.Name == "ElevatorBreaker"
@@ -6707,7 +6708,8 @@ Functions.TryInfinitePrompt = function(Prompt, Manual)
 	if Globals.InfiniteItemsUnloaded then return false end
 	if Controller and Manual and Controller:IsReplaying(Prompt) then return false end
 	if Controller and Controller:IsBusy() then
-		if Prompt and Prompt.Name == "ModulePrompt" and Drops and Prompt:IsDescendantOf(Drops) then
+		local CurrentDrops = Services.Workspace:FindFirstChild("Drops")
+		if Prompt and Prompt.Name == "ModulePrompt" and CurrentDrops and Prompt:IsDescendantOf(CurrentDrops) then
 			return true -- Auto Interact must not pick the tool back up before the lock resolves.
 		end
 		if Functions.IsInfiniteItemPrompt(Prompt) then

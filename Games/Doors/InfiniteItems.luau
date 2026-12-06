@@ -91,6 +91,9 @@ return function(Context)
         if not SameInstance and ConflictingID then
             return nil, "drop ID conflicts with the requested item"
         end
+        if State.Drops ~= State.RequestDrops and not SameInstance and not ExactID then
+            return nil, "Drops folder changed; drop identity was not confirmed"
+        end
         if not AllowDisabled and not Prompt.Enabled then return nil, "pickup prompt is disabled" end
         return { Item = Item, Prompt = Prompt, Rank = SameInstance and 3 or (ExactID and 2 or 1) }
     end
@@ -100,7 +103,38 @@ return function(Context)
         return State.Tool:IsDescendantOf(State.Character) or (Backpack and State.Tool:IsDescendantOf(Backpack))
     end
 
+    local function watchDrops(State, Folder)
+        if State.Connection then State.Connection:Disconnect(); State.Connection = nil end
+        State.Drops = Folder
+        if not Folder then return end
+        State.Connection = Folder.ChildAdded:Connect(function(Object)
+            if Controller.Active ~= State or State.Drops ~= Folder
+                or Context.Workspace:FindFirstChild("Drops") ~= Folder then return end
+            if not State.Existing[Object] then State.Candidates[Object] = true end
+            Controller:Step()
+        end)
+    end
+
+    local function reconcileDrops(State)
+        local Folder = Context.Workspace:FindFirstChild("Drops")
+        if Folder ~= State.Drops then
+            State.FolderChanges += 1
+            watchDrops(State, Folder)
+        end
+        -- Signals are an early notification. Polling also discovers replicated
+        -- roots whose event was missed, and releases departed candidate references.
+        for Object in pairs(State.Candidates) do
+            if not Folder or Object.Parent ~= Folder then State.Candidates[Object] = nil end
+        end
+        if Folder then
+            for _, Object in ipairs(Folder:GetChildren()) do
+                if not State.Existing[Object] then State.Candidates[Object] = true end
+            end
+        end
+    end
+
     local function matchingDrop(State)
+        reconcileDrops(State)
         local Candidate, Details, Count, Rank = nil, nil, 0, 0
         local Reasons, Observed = {}, 0
         for Object in pairs(State.Candidates) do
@@ -116,6 +150,32 @@ return function(Context)
             end
         end
         return Candidate, Details, Count, Reasons, Observed
+    end
+
+    local function selectDrop(State, Candidate, Details)
+        if State.Pickup and ownsPrompts() then
+            pcall(function() State.Pickup.Enabled = State.PickupEnabled end)
+        end
+        State.Drop, State.DropItem, State.Pickup = Candidate, Details.Item, Details.Prompt
+        State.SelectedDrops = State.Drops
+        State.PickupEnabled = Details.Prompt.Enabled
+        Details.Prompt.Enabled = false
+    end
+
+    local function matchesSelection(State)
+        local Candidate, Details, Count = matchingDrop(State)
+        if Count == 1 and Candidate == State.Drop and Details.Item == State.DropItem
+            and Details.Prompt == State.Pickup then
+            State.SelectedDrops = State.Drops
+            return true
+        end
+        -- Before native pickup starts, a replaced folder can supply a fresh
+        -- representation with strong identity. Same-folder substitutions fail.
+        if Count == 1 and State.Drops ~= State.SelectedDrops and Details.Rank >= 2 then
+            selectDrop(State, Candidate, Details)
+            return true
+        end
+        return false
     end
 
     local function current(State)
@@ -233,6 +293,8 @@ return function(Context)
         Controller.LastResult = {
             Item = State.Name, UseTriggered = State.UseTriggered == true,
             UseCompleted = State.UseCompleted == true,
+            DropRequested = State.DropRequested == true, DropObserved = State.Drop ~= nil,
+            DropsFolderChanges = State.FolderChanges,
             UnlockObserved = resolved(State), ItemRecovered = Returned ~= nil, Message = Message,
             PreservationObserved = State.UseTriggered == true and State.UseCompleted == true and resolved(State)
                 and Returned ~= nil and not DurabilityChanged and Message == nil,
@@ -264,19 +326,31 @@ return function(Context)
                     finish(State, "Infinite Items: equipped item or lock changed before use; interaction cancelled.")
                     return
                 end
+                if State.Tool:GetAttribute("CannotDrop") == true then
+                    finish(State, "Infinite Items: item cannot be dropped; interaction cancelled before use.")
+                    return
+                end
+                if not Context.Workspace:FindFirstChild("Drops") then
+                    finish(State, "Infinite Items: drop folder unavailable; interaction cancelled before use.")
+                    return
+                end
                 State.UseRequested = true
             else
                 if recovered(State) then
                     finish(State, State.Warning)
                     return
                 end
-                local Candidate, Details, Count = matchingDrop(State)
-                if Count ~= 1 or Candidate ~= State.Drop or not Details
-                    or Details.Item ~= State.DropItem or Details.Prompt ~= Prompt
-                    or not Prompt:IsDescendantOf(State.Drop) then
+                local Matches = matchesSelection(State)
+                if not Matches or Prompt ~= State.Pickup or not Prompt:IsDescendantOf(State.Drop) then
                     State.Worker, State.WorkerToken = nil, nil
                     restoreWorkerPrompt(State)
-                    State.RecoveryFailed = true
+                    if Matches or not State.Drops or State.Drops ~= State.SelectedDrops then
+                        -- This worker never entered the native call. Allow the
+                        -- current folder/prompt to become ready before the same deadline.
+                        State.PickupSent = false
+                    else
+                        State.RecoveryFailed = true
+                    end
                     Controller:Step()
                     return
                 end
@@ -292,8 +366,12 @@ return function(Context)
     end
 
     local function pickup(State)
-        if State.PickupSent or State.Worker or not State.Pickup or not State.Pickup.Parent
+        if State.PickupSent or State.Worker or not State.Pickup
             or not current(State) then return end
+        if not matchesSelection(State) then
+            if State.Drops and State.Drops == State.SelectedDrops then State.RecoveryFailed = true end
+            return
+        end
         State.PickupSent = true
         State.Pickup.Enabled = State.PickupEnabled
         -- There is exactly one use attempt, before the drop. Recovery cannot
@@ -348,18 +426,23 @@ return function(Context)
             finish(State, "Infinite Items: game removed or unequipped the item before drop; preservation was not confirmed.")
             return
         end
+        if State.Tool:GetAttribute("CannotDrop") == true then
+            finish(State, "Infinite Items: game marked the item as undroppable during use; preservation was not confirmed.")
+            return
+        end
+        local Folder = Context.Workspace:FindFirstChild("Drops")
+        if not Folder then
+            finish(State, "Infinite Items: drop folder unavailable after equipped use; preservation was not confirmed.")
+            return
+        end
         State.Phase, State.Deadline = "dropping", Clock() + 3
-        for _, Existing in ipairs(State.Drops:GetChildren()) do State.Existing[Existing] = true end
+        State.RequestDrops = Folder
+        for _, Existing in ipairs(Folder:GetChildren()) do State.Existing[Existing] = true end
         State.DropRequested = true
         local Ok = pcall(function()
             -- The Main gate blocks repeat input while busy. Leave Enabled alone
             -- so other game Triggered callbacks can finish the original use.
-            State.Connection = State.Drops.ChildAdded:Connect(function(Object)
-                if Controller.Active == State and not State.Existing[Object] then
-                    State.Candidates[Object] = true
-                    Controller:Step()
-                end
-            end)
+            watchDrops(State, Folder)
             State.Remote:FireServer(State.Tool)
         end)
         if not Ok then
@@ -384,6 +467,10 @@ return function(Context)
             Context.Notify("Infinite Items: drop/use preparation unavailable; interaction was not sent.")
             return false
         end
+        if Tool:GetAttribute("CannotDrop") == true then
+            Context.Notify("Infinite Items: item cannot be dropped; interaction was not sent.")
+            return false
+        end
         self.LastResult = nil
         local State = {
             Character = Character, Root = Root, Tool = Tool, Prompt = Prompt, Drops = Drops, Remote = Remote,
@@ -391,7 +478,9 @@ return function(Context)
             Durability = Tool:GetAttribute("Durability"),
             Phase = "starting", Deadline = Clock() + math.max(3, Prompt.HoldDuration + 1),
             Inventory = {}, Existing = {}, Candidates = {}, Locks = {},
+            FolderChanges = 0,
         }
+        for _, Existing in ipairs(Drops:GetChildren()) do State.Existing[Existing] = true end
         -- Only the requested tool may count as returned; existing identical tools do not.
         local Backpack = Context.Player:FindFirstChildOfClass("Backpack")
         for _, Container in ipairs({ Character, Backpack }) do
@@ -439,6 +528,7 @@ return function(Context)
         if not Context.Enabled() and not State.Cancelling then self:Cancel(true); return end
         Stepping = true
         local Ok, Err = pcall(function()
+            if State.DropRequested and State.Phase ~= "dropping" then reconcileDrops(State) end
             if State.Phase == "starting" then
                 if resolved(State) and State.UseCompleted then
                     finish(State)
@@ -453,10 +543,7 @@ return function(Context)
                 -- Revisit candidates on Heartbeat instead of assuming a fixed replication delay.
                 local StillOwned = stillOwned(State)
                 if Count == 1 and not StillOwned then
-                    local Pickup = Details.Prompt
-                    State.Drop, State.DropItem, State.Pickup = Candidate, Details.Item, Pickup
-                    State.PickupEnabled = Pickup.Enabled
-                    Pickup.Enabled = false
+                    selectDrop(State, Candidate, Details)
                     if State.Cancelling then
                         State.Phase, State.Deadline = "recovering", Clock() + 3
                         pickup(State)
@@ -470,14 +557,17 @@ return function(Context)
                     elseif Count > 1 then
                         Reason = "multiple matching new drops"
                     elseif Observed == 0 then
-                        Reason = "no new drop replicated"
+                        Reason = State.FolderChanges > 0 and "Drops folder changed; no new drop replicated" or "no new drop replicated"
                     else
                         local List = {}
                         for Text in pairs(Reasons) do table.insert(List, Text) end
                         table.sort(List)
                         Reason = table.concat(List, "; ")
                     end
-                    finish(State, "Infinite Items: drop not confirmed (" .. Reason .. "); no further use was sent.")
+                    local Outcome = resolved(State) and not recovered(State)
+                        and "; lock opened but item was not recovered. Preservation failed."
+                        or "; no further use was sent."
+                    finish(State, "Infinite Items: drop not confirmed (" .. Reason .. ")" .. Outcome)
                     return
                 end
             end
@@ -505,7 +595,10 @@ return function(Context)
                 if recovered(State) then
                     finish(State, State.Warning)
                 elseif State.RecoveryFailed or Clock() >= State.Deadline then
-                    finish(State, "Infinite Items: pickup was not confirmed. Check the dropped item; the lock was not retried.")
+                    local Message = State.FolderChanges > 0
+                        and "Infinite Items: pickup was not confirmed after the Drops folder changed. Check the item's identity; the lock was not retried."
+                        or "Infinite Items: pickup was not confirmed. Check the dropped item; the lock was not retried."
+                    finish(State, Message)
                 end
             end
         end)
