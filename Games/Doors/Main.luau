@@ -2691,25 +2691,31 @@ Functions.ApplyPositionSpoof = function(Value)
 	end
 	local State = PositionSpoofState
 	Value = Value == true
-	if State.Applied == Value then return true end
-	if Value then
-		State.HipHeight = Humanoid.HipHeight
-		RootPart.CFrame = RootPart.CFrame * CFrame.new(0, -2.346, 0)
-		Humanoid.HipHeight = 0.05
-		State.Applied = true
-		local Crouch = RemotesFolder:FindFirstChild("Crouch")
-		if Crouch then Crouch:FireServer(true, true) end
-	else
+	if not Value then
+		if not State.Applied then return true end
 		RootPart.CFrame = RootPart.CFrame * CFrame.new(0, 2.346, 0)
 		Humanoid.HipHeight = State.HipHeight
 		State.Applied = false
+		return true
 	end
+
+	if not State.Applied then
+		State.HipHeight = Humanoid.HipHeight
+		RootPart.CFrame = RootPart.CFrame * CFrame.new(0, -2.346, 0)
+		State.Applied = true
+		local Crouch = RemotesFolder:FindFirstChild("Crouch")
+		if Crouch then Crouch:FireServer(true, true) end
+	end
+	Humanoid.HipHeight = 0.05
 	return true
 end
 OnChange("PositionSpoof", Functions.ApplyPositionSpoof)
 Toggles.PositionSpoof:AddKeyPicker("PositionSpoof", {
 	Text = "Position Spoof", Default = "B", Mode = "Toggle", SyncToggleState = true
 })
+Connections.PositionSpoofGuard = Services.RunService.Heartbeat:Connect(function()
+	Functions.ApplyPositionSpoof(ToggleOn("PositionSpoof"))
+end)
 OnChange("CrouchSpoof", function(Value)
 	if RemotesFolder:FindFirstChild("Crouch") then
 		RemotesFolder.Crouch:FireServer(Value and true or Functions.IsCrouching(), true)
@@ -4339,7 +4345,7 @@ Functions.HandleCharacter = function(NewCharacter)
 
 	Character = NewCharacter
 	Humanoid = NewCharacter:WaitForChild("Humanoid", 9e9)
-	RootPart = NewCharacter:FindFirstChild("HumanoidRootPart")
+	RootPart = NewCharacter:WaitForChild("HumanoidRootPart", 9e9)
 	Camera   = Services.Workspace.CurrentCamera
 
 	Globals.OldCamera = Camera
@@ -4673,6 +4679,7 @@ Functions.HandleCharacter = function(NewCharacter)
 	Globals.OriginalC1 = (RootJoint and RootJoint:IsA("JointInstance") and RootJoint.C1) or nil
 	Globals.SpoofC1State = nil
 	Globals.SpoofC1Warned = false
+	Globals.SpoofC1Unsupported = false
 
 	local RayParams = RaycastParams.new()
 	RayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -4936,7 +4943,9 @@ Connections.MainHandler = Services.RunService.RenderStepped:Connect(function(Del
 		if Floor == "OldHotel" or Floor == "Fools" then
 			local SpoofOffset = ToggleOn("PositionSpoof") and Functions.GetNearestEntity() and 200 or ToggleOn("FigureGodmode") and Functions.GetNearestFigure() and 200 or 0
 		Globals.SpoofOffset = SpoofOffset
-		Functions.SmoothMove(Collision, RootPart.Position + Vector3.new(0, SpoofOffset, 0), Delta)
+			local Target = RootPart.Position + Vector3.new(0, SpoofOffset, 0)
+			Functions.SmoothMove(Collision, Target, Delta)
+			Functions.SmoothMove(CollisionPart, Target, Delta)
 		Collision.CanCollide = false
 			if Floor == "Fools" then
 				Collision.CollisionCrouch.CanCollide = false
