@@ -224,11 +224,12 @@ local function instance(Scheduler, Class, Name, Parent)
     return Object
 end
 
-local function fixture()
-    local F = { Scheduler = scheduler(), Events = {}, Notifications = {}, Consumed = 0,
+local function fixture(BeforeMain)
+    local F = { Scheduler = scheduler(), Events = {}, Notifications = {}, Diagnostics = {}, Consumed = 0,
         LockStarts = 0, LockCalls = 0, PickupStarts = 0, PickupCalls = 0, OtherCalls = 0,
         DropCalls = 0, Current = true, RecoverOnPickup = true, AnimationCalls = 0,
         LockReturns = 0, LockRejects = 0, TriggerEmits = 0, ServerChecks = 0, ServerAcks = 0,
+        GameCallbacks = 0, GameUseCaptures = 0, DropRejects = 0,
         ServerDelay = 0.2, ServerAck = true, EmitTriggered = true, ProtocolErrors = {} }
     local S = F.Scheduler
     local function node(Class, Name, Parent) return instance(S, Class, Name, Parent) end
@@ -294,6 +295,35 @@ local function fixture()
         if Kind == "Opened" then self.LockHost:SetAttribute("Opened", true)
         elseif Kind == "destroyed prompt" then self.Lock:Destroy()
         else self.LockHost:SetAttribute("Locked", false) end
+    end
+    function F:ScheduleValidation()
+        if not self.ServerAck then return end
+        local function Validate()
+            self.ServerChecks += 1
+            -- The default scenario consumes only local inventory. The
+            -- authority scenario consumes even after local detachment.
+            self:Consume()
+            self:Confirm(self.Confirmation)
+        end
+        if self.ServerDelay == 0 then Validate() else S:After(self.ServerDelay, Validate) end
+    end
+    function F:RegisterGameUse(Route)
+        local function Capture(Player)
+            if Player ~= self.Player then return end
+            local Character = self.Player.Character
+            local Tool = Character and Character:FindFirstChildOfClass("Tool")
+            self.GameCallbacks += 1
+            self:Record("game-capture", self.Lock).Tool = Tool
+            if Tool ~= self.Tool or not self.Lock.Enabled then return end
+            self.GameUseCaptures += 1
+            self:Record("game-use", self.Lock)
+            self:ScheduleValidation()
+        end
+        if Route == "per-prompt" then return self.Lock.Triggered:Connect(Capture) end
+        assert(Route == "global")
+        return self.Triggered:Connect(function(Prompt, Player)
+            if Prompt == self.Lock then Capture(Player) end
+        end)
     end
     function F:EmitTrigger(Player, Prompt)
         local Target = Prompt or self.Lock
@@ -366,16 +396,9 @@ local function fixture()
             F.LockCalls += 1
             F:Record("lock", Prompt)
             if F.ConsumeBeforeTrigger then F:Consume() end
-            if F.ServerAck then
-                local function Validate()
-                    F.ServerChecks += 1
-                    -- The default scenario consumes only local inventory. The
-                    -- authority scenario consumes even after local detachment.
-                    F:Consume()
-                    F:Confirm(F.Confirmation)
-                end
-                if F.ServerDelay == 0 then Validate() else S:After(F.ServerDelay, Validate) end
-            end
+            -- Some modeled game handlers read the equipped Tool only when
+            -- their Triggered callback runs, after the prompt helper fires it.
+            if not F.GameUseFromCallback then F:ScheduleValidation() end
             if F.EmitTriggered then F:EmitTrigger(F.TriggerPlayer or F.Player) end
             if F.OnLock then F.OnLock(F) end
             if F.AfterTriggerDelay then S.Task.wait(F.AfterTriggerDelay) end
@@ -408,6 +431,11 @@ local function fixture()
         F:Require(CurrentDrops ~= nil and CurrentDrops.ChildAdded:Count() == 1,
             "Drop listener was installed after FireServer")
         F:AssertDropListeners(CurrentDrops)
+        if F.RejectBeforeGameUse and F.GameUseCaptures == 0 then
+            F.DropRejects += 1
+            F:Record("drop-refused", F.Lock)
+            return
+        end
         if F.OnDrop then F.OnDrop(F) else
             F.Tool.Parent = nil
             F.DropModel, F.Pickup = F:MakeDrop()
@@ -450,6 +478,7 @@ local function fixture()
         Functions = F.Functions, Toggles = F.Toggles, Options = F.Options, Globals = F.Globals,
         Character = F.Character, LocalPlayer = F.Player, Drops = F.Drops, ItemNames = ItemNames, Objects = F.Objects,
         Connections = {}, FakePrompts = {}, task = S.Task, Floor = "Hotel",
+        warn = function(Message) table.insert(F.Diagnostics, Message) end,
         Abysall = F.Session, getgenv = function() return F.GameGlobals end,
         Services = {
             Workspace = F.World,
@@ -477,6 +506,7 @@ local function fixture()
     local Text = "local Session = Abysall\n" .. ToggleSetup .. "\n" .. RemoveESP .. "\n" .. RestoreRoomPrompt .. "\n" .. Holds .. "\n"
         .. Dispatch .. "\n" .. Gate .. "\n" .. Trigger .. "\n" .. Manual .. "\n"
         .. Triggered .. "\n" .. Changes .. "\n" .. Unload .. "\nreturn ToggleOn"
+    if BeforeMain then BeforeMain(F) end
     Env.ToggleOn = setfenv(assert(loadstring(Text, "Doors/prompt-gates")), Env)()
     function F:Begin() return self.Controller:Begin(self.Tool, self.Lock) end
     function F:Settle() for _ = 1, 3 do S:Advance(0) end end
@@ -586,8 +616,8 @@ local function complete(F, Kind)
     F:AssertSingleDispatch()
 end
 
-local function mainFixture()
-    local F = fixture()
+local function mainFixture(BeforeMain)
+    local F = fixture(BeforeMain)
     -- Replace the idle controller with one initialized through Main's complete
     -- production context. Only native calls, downloads and time remain offline.
     F.Controller:Destroy(true)
@@ -663,7 +693,7 @@ check("native model consumes an owned Tool only at delayed server validation", f
 end)
 
 for _, Delay in ipairs({ 0.01, 0.2, 1.2 }) do
-    check("equipped use, immediate drop and server-confirmed preservation at delay " .. Delay, function()
+    check("equipped use, deferred same-turn drop and server-confirmed preservation at delay " .. Delay, function()
         local F = fixture()
         F.ServerDelay = Delay
         F:Start()
@@ -674,7 +704,7 @@ for _, Delay in ipairs({ 0.01, 0.2, 1.2 }) do
             if Event.Kind == "native-start" then assert(Event.Parent == F.Character) end
         end
         assert(Times.lock == 0 and Times.trigger == 0 and Times.drop == Times.trigger,
-            "Drop was delayed after Triggered, including the obsolete 0.35-second delay")
+            "Deferred drop introduced a fixed wait after Triggered")
         F:Advance(Delay / 2)
         assert(F.PickupCalls == 0 and F.LockHost:GetAttribute("Locked") == true)
         F:Advance(Delay / 2)
@@ -684,6 +714,536 @@ for _, Delay in ipairs({ 0.01, 0.2, 1.2 }) do
         assert(F.Scheduler:Pending() == 0)
     end)
 end
+
+-- These are game-handler scheduling scenarios, not a claim about the unknown
+-- live handler. Native helper acceptance alone does not capture the game Tool.
+for _, Delivery in ipairs({ "inline", "queued" }) do
+    for _, Route in ipairs({ "per-prompt", "global" }) do
+        for _, Order in ipairs({ "before", "after" }) do
+            check("game-use scenario: " .. Delivery .. " " .. Route .. " callback registered " .. Order
+                .. " controller captures equipped Tool before drop", function()
+                local GameConnection
+                local F = mainFixture(if Order == "before" then function(Before)
+                    GameConnection = Before:RegisterGameUse(Route)
+                end else nil)
+                F.GameUseFromCallback, F.ServerDelay = true, 0.01
+                F.Lock.Triggered.Inline, F.Triggered.Inline = Delivery == "inline", Delivery == "inline"
+                F.Lock.Triggered.Deferred, F.Triggered.Deferred = Delivery == "queued", Delivery == "queued"
+                assert(F:Begin())
+                if Order == "after" then GameConnection = F:RegisterGameUse(Route) end
+                F:Settle()
+                GameConnection:Disconnect()
+                assert(F.GameCallbacks == 1 and F.GameUseCaptures == 1,
+                    "Drop overtook the modeled game callback's equipped-Tool capture")
+                local Captured, Used = false, false
+                for _, Event in ipairs(F.Events) do
+                    if Event.Kind == "game-capture" then
+                        assert(Event.Tool == F.Tool and Event.Parent == F.Character)
+                        Captured = true
+                    elseif Event.Kind == "game-use" then
+                        assert(Captured)
+                        Used = true
+                    elseif Event.Kind == "drop" then
+                        assert(Used and Event.At == 0, "Drop ran before game use or added a fixed wait")
+                    end
+                end
+                assert(F.DropCalls == 1 and F.PickupStarts == 0 and F.ServerChecks == 0)
+                F:Advance(0.01)
+                F:AssertSuccess()
+                F:Advance(10)
+                assert(F.GameUseCaptures == 1 and F.ServerChecks == 1 and F.Scheduler:Pending() == 0)
+                F:AssertSingleDispatch()
+            end)
+        end
+    end
+end
+
+for _, Delivery in ipairs({
+    { Label = "inline prompt / queued service", PromptInline = true, ServiceQueued = true },
+    { Label = "queued prompt / inline service", PromptQueued = true, ServiceInline = true },
+}) do
+    for _, Order in ipairs({ "before", "after" }) do
+        check("game-use scenario: " .. Delivery.Label .. " callback registered " .. Order
+            .. " controller captures equipped Tool before drop", function()
+            local GameConnection
+            local F = mainFixture(if Order == "before" then function(Before)
+                GameConnection = Before:RegisterGameUse("global")
+            end else nil)
+            F.GameUseFromCallback, F.ServerDelay = true, 0.01
+            F.Lock.Triggered.Inline, F.Lock.Triggered.Deferred = Delivery.PromptInline, Delivery.PromptQueued
+            F.Triggered.Inline, F.Triggered.Deferred = Delivery.ServiceInline, Delivery.ServiceQueued
+            assert(F:Begin())
+            if Order == "after" then GameConnection = F:RegisterGameUse("global") end
+            F:Settle()
+            GameConnection:Disconnect()
+            assert(F.GameCallbacks == 1 and F.GameUseCaptures == 1,
+                "Deferred drop overtook the separately queued service callback after inline per-prompt dispatch")
+            assert(F.DropCalls == 1 and F.PickupStarts == 0)
+            F:Advance(0.01)
+            F:AssertSuccess()
+            F:Advance(10)
+            assert(F.Scheduler:Pending() == 0)
+            F:AssertSingleDispatch()
+        end)
+    end
+end
+
+for _, Case in ipairs({
+    { Delivery = "inline", Route = "per-prompt" },
+    { Delivery = "queued", Route = "global" },
+}) do
+    check("game-use scenario: drop server rejects premature " .. Case.Delivery .. " " .. Case.Route
+        .. " use and consumes original at 0.2", function()
+        local F = mainFixture()
+        F.GameUseFromCallback, F.RejectBeforeGameUse = true, true
+        F.Lock.Triggered.Inline, F.Triggered.Inline = Case.Delivery == "inline", Case.Delivery == "inline"
+        F.Lock.Triggered.Deferred, F.Triggered.Deferred = Case.Delivery == "queued", Case.Delivery == "queued"
+        assert(F:Begin())
+        local GameConnection = F:RegisterGameUse(Case.Route)
+        F:Settle()
+        GameConnection:Disconnect()
+        -- An inline premature request is silently refused, leaving the original
+        -- equipped for a later game callback to issue use and consume it at .2.
+        -- The deferred request must instead reach this server after capture.
+        assert(F.GameUseCaptures == 1 and F.DropCalls == 1)
+        F:Advance(0.19)
+        assert(F.Consumed == 0 and F.ServerChecks == 0 and F.PickupStarts == 0)
+        F:Advance(0.01)
+        assert(F.DropRejects == 0 and F.Consumed == 0,
+            "Premature drop was refused, then modeled game use consumed the original at 0.2")
+        F:AssertSuccess()
+        F:Advance(10)
+        assert(F.ServerChecks == 1 and F.DropRejects == 0 and F.Scheduler:Pending() == 0)
+        F:AssertSingleDispatch()
+    end)
+end
+
+check("simultaneously delivered duplicate Triggered callbacks queue exactly one drop", function()
+    for _, Delivery in ipairs({ "inline", "queued" }) do
+        local F = mainFixture()
+        F.ServerAck, F.EmitTriggered = false, false
+        F.Lock.Triggered.Inline, F.Lock.Triggered.Deferred = Delivery == "inline", Delivery == "queued"
+        F:Start()
+        for _ = 1, 3 do F:EmitTrigger(F.Player) end
+        local function AssertOneQueuedDrop()
+            assert(F.Controller.Active.UseTriggered and F.DropCalls == 0,
+                "Triggered sent the remote inside its signal dispatch")
+            assert(F.Scheduler:Pending() == 1, "Duplicate Triggered queued multiple drop jobs")
+        end
+        if Delivery == "queued" then
+            -- This marker was queued before any callback got a turn, so their
+            -- deferred drop must remain behind all callbacks and this marker.
+            F.Scheduler.Task.defer(AssertOneQueuedDrop)
+        else AssertOneQueuedDrop() end
+        F:Settle()
+        assert(F.DropCalls == 1 and F.LockStarts == 1)
+        complete(F)
+        assert(F.Scheduler:Pending() == 0)
+    end
+end)
+
+check("Main requires the exact local per-prompt and service triggers in either event order", function()
+    for _, First in ipairs({ "per-prompt", "service" }) do
+        local F = mainFixture()
+        F.ServerAck, F.EmitTriggered = false, false
+        F:Start()
+        local Other = F:Node("ProximityPrompt", "UnlockPrompt", F.LockHost)
+        local OtherPlayer = F:Node("Player", "OtherPlayer")
+        local function PromptTrigger()
+            F.Triggered.Suppressed = true
+            F:EmitTrigger(F.Player)
+            F.Triggered.Suppressed = false
+        end
+        local function ServiceTrigger() F.Triggered:Fire(F.Lock, F.Player) end
+        -- The unrelated notifications below must not substitute for the second
+        -- exact signal, even after the first exact signal has been accepted.
+        if First == "per-prompt" then PromptTrigger() else ServiceTrigger() end
+        F:Settle()
+        F.Lock.Triggered:Fire(OtherPlayer)
+        F.Lock.Triggered:Fire(nil)
+        Other.Triggered:Fire(F.Player)
+        F.Triggered:Fire(Other, F.Player)
+        F.Triggered:Fire(F.Lock, OtherPlayer)
+        F.Triggered:Fire(F.Lock, nil)
+        F:Settle()
+        assert(F.DropCalls == 0 and F.PickupStarts == 0 and F:OwnsOriginal(),
+            "Wrong prompt/player or a single acknowledgement authorized Main's drop")
+        if First == "per-prompt" then ServiceTrigger() else PromptTrigger() end
+        F:Settle()
+        assert(F.DropCalls == 1 and F.LockStarts == 1)
+        complete(F)
+    end
+end)
+
+check("Main bounds a missing per-prompt or service checkpoint without sending a drop", function()
+    for _, Missing in ipairs({ "per-prompt", "service" }) do
+        local F = mainFixture()
+        F.ServerAck, F.EmitTriggered = false, false
+        assert(F:Begin())
+        F:EmitTrigger(F.Player) -- Both events precede UseRequested and must be ignored.
+        F:Settle()
+        assert(F.DropCalls == 0, "A pre-request event was retained as use authorization")
+        if Missing == "per-prompt" then F.Triggered:Fire(F.Lock, F.Player)
+        else
+            F.Triggered.Suppressed = true
+            F:EmitTrigger(F.Player)
+            F.Triggered.Suppressed = false
+        end
+        F:Settle()
+        F:Advance(2.99)
+        assert(F.Controller:IsBusy() and F.DropCalls == 0 and F.PickupStarts == 0)
+        F:Advance(0.02)
+        F:AssertIdle()
+        F:AssertPreserved()
+        F:AssertResult(Missing == "service", false, true, false)
+        F:AssertWarning(Missing == "service" and "prompt service did not confirm" or "unlock prompt did not trigger")
+        F:EmitTrigger(F.Player)
+        F:Advance(20)
+        assert(F.DropCalls == 0 and F.PickupStarts == 0 and F.LockStarts == 1 and F.Scheduler:Pending() == 0)
+    end
+end)
+
+check("cancel, toggle, selection, unload and supersession discard an unsent deferred drop", function()
+    for _, Stop in ipairs({ "cancel", "toggle", "selection", "unload", "supersession" }) do
+        local F = mainFixture()
+        F.ServerAck, F.EmitTriggered, F.Lock.Triggered.Inline = false, false, true
+        F:Start()
+        local State = F.Controller.Active
+        F:EmitTrigger(F.Player)
+        assert(State.UseTriggered and not State.UseConnection and F.DropCalls == 0,
+            "The cancellation boundary already sent its drop: " .. Stop)
+        if Stop == "cancel" then F.Controller:Cancel(true)
+        elseif Stop == "toggle" then F:SetToggle("InfiniteItemsToggle", false)
+        elseif Stop == "selection" then F:Select({})
+        elseif Stop == "unload" then F:Unload()
+        else F.GameGlobals.Abysall = {} end
+        F:Settle()
+        F:Advance(10)
+        F:AssertIdle()
+        F:AssertPreserved()
+        assert(F.DropCalls == 0 and F.PickupStarts == 0 and F.LockStarts == 1 and F.Scheduler:Pending() == 0,
+            "Unsent drop survived " .. Stop .. " or entered recovery")
+        assert(State.PendingNativeHold == nil, "Cancelled interaction retained a native-hold lease")
+        if Stop == "unload" or Stop == "supersession" then
+            assert(F.Controller.Destroyed and F.Heartbeat:Count() == 0)
+        end
+    end
+end)
+
+check("queued drop revalidates original Tool, current session and character before sending", function()
+    for _, Invalid in ipairs({ "replaced Tool", "session", "character", "root", "humanoid" }) do
+        local F = pendingFixture()
+        F.EmitTriggered, F.Lock.Triggered.Inline = false, true
+        F:Start()
+        F:EmitTrigger(F.Player)
+        assert(F.Controller.Active.UseTriggered and F.DropCalls == 0)
+        if Invalid == "replaced Tool" then
+            F.Tool.Parent = F.Backpack
+            F:Node("Tool", F.Tool.Name, F.Character):SetAttribute("ID", F.Tool:GetAttribute("ID"))
+        elseif Invalid == "session" then F.Current = false
+        elseif Invalid == "character" then F.Player.Character = F:Node("Model", "NewCharacter", F.World)
+        elseif Invalid == "root" then F.Root.Parent = nil
+        else F:Node("Humanoid", "Humanoid", F.Character).Health = 0 end
+        F:Settle()
+        F:Advance(10)
+        F:AssertIdle()
+        assert(F.DropCalls == 0 and F.PickupStarts == 0 and F.LockStarts == 1 and F.Scheduler:Pending() == 0,
+            "Queued drop entered a changed " .. Invalid .. " context")
+    end
+end)
+
+check("CannotDrop and live Drops snapshot are revalidated at the deferred drop boundary", function()
+    for _, Changed in ipairs({ "CannotDrop", "missing folder", "replacement folder" }) do
+        local F = pendingFixture()
+        F.EmitTriggered, F.Lock.Triggered.Inline = false, true
+        F:Start()
+        F:EmitTrigger(F.Player)
+        assert(F.DropCalls == 0 and F.Controller.Active.UseTriggered)
+        local Existing, ExistingPickup
+        if Changed == "CannotDrop" then F.Tool:SetAttribute("CannotDrop", true)
+        elseif Changed == "missing folder" then F.Drops.Parent = nil
+        else
+            F:ReplaceDrops()
+            Existing, ExistingPickup = F:MakeDrop()
+        end
+        F:Settle()
+        if Changed == "replacement folder" then
+            assert(F.DropCalls == 1 and F.Controller.Active.Drop == F.DropModel,
+                "Drop worker used a stale folder or a root present before its request")
+            F:AssertDropListeners(F.Drops)
+            complete(F)
+            assert(Existing.Parent == F.Drops and ExistingPickup.Enabled)
+        else
+            F:Advance(10)
+            F:AssertIdle()
+            F:AssertPreserved()
+            F:AssertWarning(Changed == "CannotDrop" and "undroppable during use" or "folder unavailable")
+            assert(F.DropCalls == 0 and F.PickupStarts == 0 and F.Scheduler:Pending() == 0)
+        end
+    end
+end)
+
+check("deferred drop worker is separate from native use and finishes before pickup", function()
+    local F = pendingFixture()
+    F.Lock.Triggered.Inline, F.Drops.ChildAdded.Inline = true, true
+    local UseWorker, DropWorker, DropReturned
+    F.OnLockStart = function() UseWorker = coroutine.running() end
+    F.OnDrop = function()
+        DropWorker = coroutine.running()
+        assert(DropWorker ~= UseWorker, "Drop still ran inside the native Triggered dispatch")
+        F.Tool.Parent = nil
+        F.DropModel, F.Pickup = F:MakeDrop()
+        F:Confirm()
+        F.Controller:Step()
+        assert(F.PickupStarts == 0)
+        F.Scheduler.Task.wait(0.4)
+        DropReturned = true
+    end
+    F.OnPickup = function()
+        assert(DropReturned and coroutine.status(DropWorker) == "dead",
+            "Pickup entered while the drop remote wrapper was still running")
+        F:Recover()
+    end
+    F:Start()
+    assert(F.LockReturns == 1 and F.DropCalls == 1 and F.PickupStarts == 0 and F.Controller:IsBusy())
+    F:Advance(0.39)
+    assert(F.PickupStarts == 0 and not DropReturned)
+    F:Advance(0.01)
+    F:AssertSuccess()
+    F:Advance(10)
+    assert(F.Scheduler:Pending() == 0)
+    F:AssertSingleDispatch()
+end)
+
+for _, Stop in ipairs({ "toggle", "unload" }) do
+    check(Stop .. " during blocked drop recovery closes the drop worker before one bounded pickup", function()
+        local F = mainFixture()
+        F.ServerAck, F.PickupDelay = false, 0.4
+        local DropWorker, DropReturned
+        F.OnDrop = function()
+            DropWorker = coroutine.running()
+            F.Tool.Parent = nil
+            F.DropModel, F.Pickup = F:MakeDrop()
+            F:Confirm()
+            F.Controller:Step()
+            assert(F.Controller.Active.Phase == "recovering" and F.PickupStarts == 0)
+            F.Scheduler.Task.wait(60)
+            DropReturned = true
+        end
+        F.OnPickup = function()
+            assert(F.Scheduler.Cancelled[DropWorker] and coroutine.status(DropWorker) == "dead",
+                "Pickup completed before the suspended drop wrapper was closed")
+            F:Recover()
+        end
+        F:Start()
+        local State, Deadline = F.Controller.Active, F.Controller.Active.Deadline
+        assert(State.Phase == "recovering" and State.UseCompleted and F.LockReturns == 1
+            and State.DropWorker == DropWorker and F.PickupStarts == 0 and F.Tool.Parent == nil,
+            "Fixture missed completed native use with an accepted, suspended drop")
+        F:Advance(0.25)
+        if Stop == "toggle" then F:SetToggle("InfiniteItemsToggle", false) else F:Unload() end
+        assert(F.Scheduler.Cancelled[DropWorker] and coroutine.status(DropWorker) == "dead"
+            and State.DropWorker == nil and F.PickupStarts == 0,
+            "Recovery cancellation retained the drop worker that blocks pickup")
+        assert(F.Controller.Active == State and State.Deadline == Deadline and F.Controller.LastResult == nil,
+            "Cancellation extended recovery or finished while the Tool was still dropped")
+        F:Settle()
+        local PickupWorker = State.Worker
+        assert(F.PickupStarts == 1 and F.PickupCalls == 0 and PickupWorker and F.Controller.Active == State)
+        F.Controller:Cancel(true)
+        assert(State.Worker == PickupWorker and not F.Scheduler.Cancelled[PickupWorker]
+            and State.Deadline == Deadline, "Repeated cancellation replaced an already-started native pickup")
+        F:Advance(0.39)
+        assert(F.Controller.Active == State and F.PickupStarts == 1 and F.PickupCalls == 0
+            and F.Tool.Parent == nil and F.Controller.LastResult == nil)
+        F:Advance(0.01)
+        F:AssertSuccess()
+        assert(State.Deadline == Deadline and not DropReturned, "Recovery changed its deadline or resumed the old drop")
+        if Stop == "unload" then assert(F.Controller.Destroyed and F.Heartbeat:Count() == 0) end
+        F:Advance(100)
+        assert(not DropReturned and F.Scheduler:Pending() == 0)
+        F:AssertSingleDispatch()
+    end)
+end
+
+check("Main allows the native HoldBegan delivered after the raw executor already returned", function()
+    local F = mainFixture()
+    F.ServerAck, F.EmitTriggered = false, false
+    local HoldsAfterBegin, NativeHolds = nil, 0
+    F.OnLockStart = function()
+        F.Scheduler:After(0.05, function()
+            NativeHolds += 1
+            assert(F.LockReturns == 1, "Delayed native hold did not follow raw executor return")
+            F.Lock.Holding = true
+            F.HoldBegan:Fire(F.Lock)
+            assert(F.Lock.Holding and F.Lock.HoldsEnded == HoldsAfterBegin,
+                "Main ended the controller's delayed native hold before it could trigger")
+        end)
+    end
+    assert(F:Begin())
+    HoldsAfterBegin = F.Lock.HoldsEnded
+    F:Settle()
+    assert(F.LockReturns == 1 and not F.Controller:IsReplaying(F.Lock) and F.DropCalls == 0)
+    F:Advance(0.05)
+    assert(NativeHolds == 1 and F.Lock.Holding and F.DropCalls == 0 and F.PickupStarts == 0)
+    F:EmitTrigger(F.Player)
+    F:Settle()
+    assert(F.DropCalls == 1 and F.LockStarts == 1 and F.PickupStarts == 0)
+    complete(F)
+end)
+
+check("native hold lease is prompt-specific, consumed once and cleared by cancellation", function()
+    local F = mainFixture()
+    F.ServerAck, F.EmitTriggered = false, false
+    F:Start()
+    local State, Holds = F.Controller.Active, F.Lock.HoldsEnded
+    local Other = F:Node("ProximityPrompt", "UnlockPrompt", F.LockHost)
+    assert(not F.Controller:IsReplaying(F.Lock), "Ordinary replay query claimed an already-returned executor")
+    F.HoldBegan:Fire(Other)
+    assert(Other.HoldsEnded == 1 and F.Lock.HoldsEnded == Holds, "Another prompt consumed the native hold lease")
+    F.Lock.Holding = true
+    F.HoldBegan:Fire(F.Lock)
+    assert(F.Lock.Holding and F.Lock.HoldsEnded == Holds, "First delayed native hold was intercepted")
+    F.HoldBegan:Fire(F.Lock)
+    assert(not F.Lock.Holding and F.Lock.HoldsEnded == Holds + 1,
+        "A repeated manual hold bypassed the busy controller after the lease was consumed")
+    F.Controller:Cancel(true)
+    F:Settle()
+    F:AssertIdle()
+    F:AssertPreserved()
+    assert(State.PendingNativeHold == nil and not F.Controller:IsReplaying(F.Lock, true))
+    F:EmitTrigger(F.Player)
+    F:Advance(10)
+    assert(F.DropCalls == 0 and F.PickupStarts == 0 and F.LockStarts == 1 and F.Scheduler:Pending() == 0)
+end)
+
+check("confirmation timeout clears native hold lease before a blocked pickup", function()
+    local F = mainFixture()
+    F.ServerAck, F.AfterTriggerDelay, F.PickupDelay = false, 60, 60
+    local UseWorker
+    F.OnLockStart = function() UseWorker = coroutine.running() end
+    F:Start()
+    F:Advance(3.1)
+    local State = F.Controller.Active
+    assert(State.Phase == "recovering" and F.Scheduler.Cancelled[UseWorker]
+        and coroutine.status(UseWorker) == "dead" and F.LockReturns == 0
+        and F.PickupStarts == 1 and F.PickupCalls == 0,
+        "Fixture missed native-use timeout followed by a still-running pickup")
+    local PickupWorker, Deadline = State.Worker, State.Deadline
+    local PendingHold, HoldsEnded = State.PendingNativeHold, F.Lock.HoldsEnded
+    local Gate, GateResult = F.Functions.TryInfinitePrompt, nil
+    F.Functions.TryInfinitePrompt = function(Prompt, Manual)
+        local Result = Gate(Prompt, Manual)
+        if Prompt == F.Lock and Manual then GateResult = Result end
+        return Result
+    end
+    F.Lock.Holding = true
+    F.HoldBegan:Fire(F.Lock)
+    F.Functions.TryInfinitePrompt = Gate
+    assert(GateResult == true and F.Lock.HoldsEnded == HoldsEnded + 1 and not F.Lock.Holding,
+        "Timed-out native use left a lease that let another lock hold bypass Main's busy gate")
+    assert(PendingHold == nil and State.PendingNativeHold == nil,
+        "Native hold lease survived cancellation of its timed-out worker")
+    assert(State.Worker == PickupWorker and not F.Scheduler.Cancelled[PickupWorker]
+        and State.Deadline == Deadline and F.LockStarts == 1 and F.DropCalls == 1,
+        "Blocking the lock hold disturbed pickup or replayed the original use")
+    F:Advance(3.01)
+    F:AssertIdle()
+    F:AssertWarning("pickup was not confirmed")
+    F:AssertResult(true, false, false, false)
+    F:Advance(100)
+    assert(F.LockStarts == 1 and F.LockReturns == 0 and F.PickupStarts == 1
+        and F.PickupCalls == 0 and F.Scheduler:Pending() == 0)
+    F:AssertSingleDispatch()
+end)
+
+for _, Stage in ipairs({ "observer", "remote" }) do
+    check("diagnostics distinguish a throwing " .. Stage .. " from a silently refused drop", function()
+        local F = mainFixture()
+        F.ServerAck = false
+        local ErrorText = "fixture " .. Stage .. " failure"
+        local LongError = string.rep("callback context / ", 12) .. ErrorText
+        if Stage == "observer" then F.Drops.ChildAdded.Connect = function() error(LongError) end
+        else F.OnDrop = function() error(LongError) end end
+        F:Start()
+        assert(F.Controller:IsBusy() and F.PickupStarts == 0)
+        F:Advance(2.99)
+        assert(F.Controller:IsBusy(), "Local drop failure changed the bounded pending-drop deadline")
+        F:Advance(0.02)
+        F:AssertIdle()
+        F:AssertPreserved()
+        local Result = F:AssertResult(true, false, true, false)
+        assert(Result.DropStage == Stage and Result.DropCallAttempted == (Stage == "remote"),
+            "Diagnostic result confused observer setup with an attempted remote call")
+        assert(type(Result.DropError) == "string" and #Result.DropError <= 160 and Result.DropError:find(ErrorText, 1, true),
+            "Diagnostic result lost the local exception")
+        assert(Result.NativeReturned and Result.NativeReturned == Result.UseCompleted)
+        F:AssertDropReason("item is still in inventory; drop was not observed")
+        F:AssertDropReason("local " .. Stage .. " failure")
+        assert(F.DropCalls == (Stage == "remote" and 1 or 0) and F.PickupStarts == 0)
+        assert(#F.Diagnostics == 1 and F.Diagnostics[1]:find("[Abysall:InfiniteItems] Lockpick", 1, true)
+            and F.Diagnostics[1]:find("drop=" .. Stage, 1, true) and F.Diagnostics[1]:find("finished=", 1, true),
+            "Main did not emit the bounded result trace for F9 diagnostics")
+        F:Advance(20)
+        assert(F.Scheduler:Pending() == 0)
+        F:AssertSingleDispatch()
+    end)
+end
+
+check("Main exposes its controller and retains only the last eight scalar diagnostic results", function()
+    local F = mainFixture()
+    assert(F.Session.InfiniteItems == F.Controller and F.GameGlobals.Abysall.InfiniteItems == F.Controller,
+        "Main's session alias did not expose its actual controller")
+    local Results = {}
+    local function DataOnly(Value, Seen)
+        local Kind = type(Value)
+        if Kind ~= "table" then
+            assert(Kind == "nil" or Kind == "string" or Kind == "number" or Kind == "boolean",
+                "Diagnostics retained executable or instance data: " .. Kind)
+            return
+        end
+        assert(type(Value.IsA) ~= "function" and getmetatable(Value) == nil,
+            "Diagnostics retained a mock Instance or its metatable")
+        assert(not Seen[Value], "Diagnostics retained a cycle")
+        Seen[Value] = true
+        for Key, Child in pairs(Value) do
+            assert(type(Key) == "string" or type(Key) == "number", "Diagnostics retained an object key")
+            DataOnly(Child, Seen)
+        end
+        Seen[Value] = nil
+    end
+    for Index = 1, 12 do
+        F.LockHost:SetAttribute("Locked", true)
+        F.Lock.Enabled = true
+        F.Tool.Parent = F.Character
+        F.DropModel, F.Pickup, F.Returned = nil, nil, nil
+        F:Start()
+        F:Advance(0.2)
+        F:AssertIdle()
+        F:AssertPreserved()
+        local Result = F:AssertResult(true, true, true, true)
+        Results[Index] = Result
+        assert(Result.NativeReturned == Result.UseCompleted and Result.NativeReturned
+            and Result.DropCallAttempted and Result.DropStage == "returned" and Result.DropError == nil)
+        assert(type(Result.Trace) == "table" and #Result.Trace > 0 and #Result.Trace <= 16)
+        local Elapsed = 0
+        for _, Entry in ipairs(Result.Trace) do
+            assert(type(Entry.Event) == "string" and type(Entry.Milliseconds) == "number"
+                and Entry.Milliseconds >= Elapsed, "Trace lost its event or monotonic elapsed milliseconds")
+            Elapsed = Entry.Milliseconds
+        end
+        assert(Result.Trace[1].Milliseconds == 0 and Elapsed == 200,
+            "Trace used cumulative clock time instead of this sequence's elapsed time")
+        assert(#F.Controller.History == math.min(Index, 8) and F.Controller.History[#F.Controller.History] == Result)
+        DataOnly(Result, {})
+    end
+    assert(F.Controller.History[1] == Results[5] and F.Controller.History[8] == Results[12],
+        "History retained the wrong eight completed interactions")
+    DataOnly(F.Controller.History, {})
+    assert(F.DropCalls == 12 and F.LockStarts == 12 and F.PickupStarts == 12 and #F.Diagnostics == 0
+        and #F.Notifications == 0 and F.Scheduler:Pending() == 0)
+    F:Unload()
+end)
 
 check("lifecycle captures original identity and exposes starting, dropping, confirming and recovering", function()
     local F = pendingFixture()
@@ -830,7 +1390,10 @@ end
 for _, Result in ipairs({ "nil", "true", "false" }) do
     check("accepted Triggered with " .. Result .. " return but no server ack is recovery with warning", function()
         local F = pendingFixture()
-        if Result == "true" then F.LockResult = true elseif Result == "false" then F.LockResult = false end
+        if Result == "true" then F.LockResult = true
+        elseif Result == "false" then
+            F.LockResult, F.AfterTriggerDelay = false, 0 -- Accept the deferred drop before the input fails.
+        end
         F:Start()
         if Result ~= "false" then
             F:Advance(2.9)
@@ -849,6 +1412,23 @@ for _, Result in ipairs({ "nil", "true", "false" }) do
         F:AssertSingleDispatch()
     end)
 end
+
+check("native failure after Triggered but before deferred drop sends no remote and starts no recovery", function()
+    for _, Failure in ipairs({ "false return", "throw" }) do
+        local F = pendingFixture()
+        if Failure == "false return" then F.LockResult = false else F.LockThrowsAfter = true end
+        F:Start()
+        F:AssertIdle()
+        F:AssertPreserved()
+        F:AssertWarning("input failed")
+        F:AssertResult(true, false, true, false)
+        assert(F.DropCalls == 0 and F.PickupStarts == 0 and F.LockStarts == 1,
+            "Failed native input sent its still-queued drop: " .. Failure)
+        F:Advance(100)
+        assert(F.Scheduler:Pending() == 0)
+        F:AssertSingleDispatch()
+    end
+end)
 
 check("server confirmation waits for a yielding native call to return before pickup", function()
     local F = fixture()
@@ -1019,7 +1599,7 @@ for _, Failure in ipairs({ "before Triggered", "after Triggered", "drop remote",
     check("throwing " .. Failure .. " reports failure with no retry", function()
         local F = pendingFixture()
         if Failure == "before Triggered" then F.LockThrows = true
-        elseif Failure == "after Triggered" then F.LockThrowsAfter = true
+        elseif Failure == "after Triggered" then F.LockThrowsAfter, F.AfterTriggerDelay = true, 0
         elseif Failure == "drop remote" then F.OnDrop = function() error("drop failed") end
         elseif Failure == "drop remote after replication" then
             F.OnDrop = function()
@@ -1048,7 +1628,9 @@ check("synchronous ChildAdded excludes old drops and immediately matches the new
     local Existing, ExistingPickup = F:MakeDrop()
     F:Start()
     assert(F.Controller.Active.Drop == F.DropModel and F.LockCalls == 1 and F.PickupCalls == 0)
-    assert(F.Events[4].Kind == "drop" and F.Events[4].At == 0)
+    local DropAt
+    for _, Event in ipairs(F.Events) do if Event.Kind == "drop" then DropAt = Event.At end end
+    assert(DropAt == 0, "Same-turn deferred drop was delayed")
     complete(F)
     assert(F.Events[#F.Events].Prompt ~= ExistingPickup and Existing.Parent == F.Drops)
 end)
@@ -1983,6 +2565,7 @@ end)
 check("old native worker completion cannot clear a newer recovery worker", function()
     local F = pendingFixture()
     F.OnLock = function()
+        F.Scheduler.Task.wait(0) -- Let the separately queued drop be accepted first.
         F.Controller:Cancel(true)
         assert(F.Controller.Active.Phase == "recovering")
     end
@@ -1997,14 +2580,14 @@ check("old native worker completion cannot clear a newer recovery worker", funct
     F:AssertSingleDispatch()
 end)
 
-check("inline Triggered and ChildAdded with a throwing drop cancel native use before pickup", function()
+check("inline Triggered queues a throwing drop that cancels native use before pickup", function()
     local F = pendingFixture()
     F.Lock.Triggered.Inline, F.Drops.ChildAdded.Inline = true, true
     F.AfterTriggerDelay = 60
     local UseWorker, ReachedNativeWait
     F.OnLockStart = function() UseWorker = coroutine.running() end
     F.OnDrop = function()
-        assert(coroutine.running() == UseWorker, "Triggered did not run inline inside native use")
+        assert(coroutine.running() ~= UseWorker, "Drop ran inline inside native use")
         F.Tool.Parent = nil
         F.DropModel, F.Pickup = F:MakeDrop()
         assert(F.Controller.Active.Drop == F.DropModel and F.PickupStarts == 0,
@@ -2060,7 +2643,8 @@ check("inline native use destroys the resolved prompt then yields without early 
     F.Lock.Triggered.Inline, F.Drops.ChildAdded.Inline = true, true
     F.AfterTriggerDelay = 0.8
     F.OnLock = function()
-        assert(F.Controller.Active.Drop == F.DropModel and F.PickupStarts == 0)
+        assert(F.Controller.Active.Drop == nil and F.DropCalls == 0 and F.Tool.Parent == F.Character
+            and F.PickupStarts == 0, "Drop overtook the native callback before it yielded")
         F.Lock:Destroy()
     end
     F:Start()
@@ -2079,8 +2663,8 @@ for _, Delivery in ipairs({ "inline", "queued" }) do
         F.Lock.Triggered.Deferred = Delivery == "queued"
         assert(F:Begin())
         local Observed = 0
-        -- Register after the controller to exercise a game callback whose turn
-        -- comes after requestDrop has already run inside the same Triggered event.
+        -- Register after the controller so this callback shares the original
+        -- dispatch with the controller's claim, ahead of its deferred drop.
         local GameConnection = F.Lock.Triggered:Connect(function(Player)
             assert(Player == F.Player and F.Lock.Enabled, "Controller disabled a pending game use callback")
             Observed += 1
@@ -2377,6 +2961,7 @@ check("Main closing native use preserves newer prompt settings during deferred c
     F.Lock.Triggered.Inline, F.Drops.ChildAdded.Inline = true, true
     local State, Worker, Before, LockEnds, PickupEnds
     F.OnLock = function()
+        F.Scheduler.Task.wait(0) -- Reach unload inside native use after drop acceptance.
         State, Worker = F.Controller.Active, coroutine.running()
         assert(State.Drop == F.DropModel and F.Lock.HoldDuration == 0)
         F:Unload()
@@ -2567,14 +3152,16 @@ check("replay guard is per prompt and automation cannot pick up during native un
     local F = pendingFixture()
     local OtherLock = F:Node("ProximityPrompt", "UnlockPrompt", F.LockHost)
     local Ordinary = F:Node("ProximityPrompt", "ActivateEventPrompt", F:Node("Part", "Lever", F.World))
+    local Existing, ExistingPickup = F:MakeDrop({ Name = "SkeletonKey", ID = "unrelated" })
     F.OnLock = function()
         assert(F.Controller:IsReplaying(F.Lock) and not F.Controller:IsReplaying(OtherLock))
         assert(not F.Functions.TryInfinitePrompt(F.Lock, true), "Native lock hold was intercepted recursively")
         assert(F.Functions.TryInfinitePrompt(F.Lock) and F.Functions.TryInfinitePrompt(OtherLock))
         assert(not F.Functions.TryInfinitePrompt(Ordinary))
-        F.Functions.FirePrompt(F.Pickup)
-        F.Functions.ForceFirePrompt(F.Pickup)
-        assert(F.PickupCalls == 0)
+        F.Functions.FirePrompt(ExistingPickup)
+        F.Functions.ForceFirePrompt(ExistingPickup)
+        assert(F.DropCalls == 0 and F.PickupCalls == 0 and Existing.Parent == F.Drops,
+            "Automation entered pickup during the native callback before deferred drop")
     end
     F:Start()
     F.Functions.TriggerPrompt(F.Pickup)

@@ -6706,7 +6706,7 @@ end)
 Functions.TryInfinitePrompt = function(Prompt, Manual)
 	local Controller = Functions.InfiniteItems
 	if Globals.InfiniteItemsUnloaded then return false end
-	if Controller and Manual and Controller:IsReplaying(Prompt) then return false end
+	if Controller and Manual and Controller:IsReplaying(Prompt, true) then return false end
 	if Controller and Controller:IsBusy() then
 		local CurrentDrops = Services.Workspace:FindFirstChild("Drops")
 		if Prompt and Prompt.Name == "ModulePrompt" and CurrentDrops and Prompt:IsDescendantOf(CurrentDrops) then
@@ -6739,6 +6739,7 @@ Functions.InfiniteItems = Abysall.RunModule(Abysall.FetchModules({
 }, "Preparing item interactions", 0.9, 0.9).InfiniteItems, "Doors/InfiniteItems")({
 	Workspace = Services.Workspace, RunService = Services.RunService, Player = LocalPlayer,
 	FirePrompt = Functions.RawFirePrompt,
+	RequireServiceTrigger = true,
 	RestorePrompt = function(Prompt)
 		if Globals.InfiniteItemsUnloaded then
 			local Duration = Prompt:GetAttribute("HoldDuration_Old")
@@ -6759,12 +6760,22 @@ Functions.InfiniteItems = Abysall.RunModule(Abysall.FetchModules({
 		return Active == Session or Active == nil
 	end end)(Abysall),
 	GetDropRemote = function() return RemotesFolder and RemotesFolder:FindFirstChild("DropItem") end,
+	ReportResult = function(Result)
+		if not Result.Message or Globals.InfiniteItemsUnloaded then return end
+		local Events = {}
+		for _, Entry in ipairs(Result.Trace) do Events[#Events + 1] = Entry.Event .. "=" .. Entry.Milliseconds .. "ms" end
+		warn("[Abysall:InfiniteItems] " .. Result.Item .. " " .. Result.Outcome
+			.. " floor=" .. tostring(Floor) .. " tool=" .. Result.ToolLocation .. " drop=" .. tostring(Result.DropStage)
+			.. " | " .. table.concat(Events, ", "))
+	end,
 	Notify = function(Message)
 		if not Globals.InfiniteItemsUnloaded then Library:Notify(Message) end
 	end,
 })
+Session.InfiniteItems = Functions.InfiniteItems
 
-Connections.InfiniteItemsHandler = Services.ProximityPromptService.PromptTriggered:Connect(function(Object)
+Connections.InfiniteItemsHandler = Services.ProximityPromptService.PromptTriggered:Connect(function(Object, TriggeringPlayer)
+	if Functions.InfiniteItems then Functions.InfiniteItems:ObserveTriggered(Object, TriggeringPlayer) end
 	-- ONCEDEN sadece FakePrompt (klon) nesneleri islenirdi.
 	-- Klon/parent degistirme kaldirildigi icin artik GERCEK prompt'lar isleniyor.
 	if Object:GetAttribute("FakePrompt") then return end

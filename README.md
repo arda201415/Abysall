@@ -59,6 +59,10 @@ been performed. Current hub resource counts are available through
 DOORS **Infinite Items** checks the current `Drops` folder while waiting for a
 pickup. A successful unlock alone does not confirm preservation: the server can
 still consume the tool, and a missing drop is reported as a failure.
+Drop requests run after the current prompt callback dispatch so game callbacks
+can read the equipped tool first. The last eight local timing reports are available
+in `getgenv().Abysall.InfiniteItems.History`; failures also print a compact F9 trace.
+These reports record client events and do not prove the server's processing order.
 
 DOORS **Velocity Manipulation** uses **V** to toggle forward movement at the
 selected speed. Both methods hold altitude while collisions are disabled;
