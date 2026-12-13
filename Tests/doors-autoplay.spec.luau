@@ -408,6 +408,39 @@ check("Auto Play withdraws from Figure within 60 studs while preserving speed", 
     end
 end)
 
+check("Auto Play clears a stationary Figure boundary before resuming a safe waypoint", function()
+    for _, Distance in ipairs({ 20, 60 }) do
+        for _, ArrivalTolerance in ipairs({ 0, 1 }) do
+            local F = fixture()
+            F.Humanoid.WalkSpeed = 21
+            F.Root.Position = vector(-Distance)
+            local Target = node("Part", "Door", F.World)
+            Target.Position = vector(-100)
+            local Figure = node("Model", "Figure", F.World)
+            Figure.PrimaryPart = node("Part", "HumanoidRootPart", Figure)
+            table.insert(F.Objects.Entities, Figure)
+            local Withdrawals, Progress = 0, 0
+            F.OnMove = function(Position, Root)
+                if Position == Target.Position then
+                    Progress += 1
+                    assert((Root.Position - Figure.PrimaryPart.Position).Magnitude > 60,
+                        "Waypoint resumed inside the Figure activation boundary")
+                    Root.Position = Position
+                else
+                    Withdrawals += 1
+                    local Direction = (Figure.PrimaryPart.Position - Position).Unit
+                    Root.Position = Position + Direction * ArrivalTolerance
+                end
+                assert(F.Humanoid.WalkSpeed == 21, "Figure clearance changed WalkSpeed")
+            end
+            assert(F.API.WalkToInstance(Target, 2), "Stationary Figure trapped walking at the retreat boundary")
+            assert(Withdrawals == 1 and Progress == 1 and F.Root.Position == Target.Position,
+                "Walking kept retreating after reaching the safe side of the boundary")
+            assert(F.Clock <= 0.2 and F.DestroyedPaths == 1 and #F.Errors == 0)
+        end
+    end
+end)
+
 check("Auto Play pauses waypoint progress while Figure approaches during a walk", function()
     local F = fixture()
     F.Humanoid.WalkSpeed = 21

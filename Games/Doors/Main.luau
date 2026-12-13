@@ -6098,6 +6098,7 @@ Globals.AutoPlayRunning = false
 Globals.AutoPlayState = ""
 
 local AUTOPLAY_FIGURE_DISTANCE = 60
+local AUTOPLAY_FIGURE_CLEARANCE = 4
 local AUTOPLAY_WALKSPEED = 16
 local AutoPlaySavedWalkSpeed = setmetatable({}, { __mode = "k" })
 
@@ -6324,7 +6325,7 @@ AutoPlayAvoidFigure = function()
 		Away = Vector3.new(0, 0, 1)
 	end
 	-- sadece konum degistir, yon ve hiz aynen kalir
-	local Target = Part.Position + Away.Unit * AUTOPLAY_FIGURE_DISTANCE
+	local Target = Part.Position + Away.Unit * (AUTOPLAY_FIGURE_DISTANCE + AUTOPLAY_FIGURE_CLEARANCE)
 	pcall(function()
 		Hum:MoveTo(Target)
 	end)
