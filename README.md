@@ -41,6 +41,24 @@ list and the Home changelog all read `Components/GameRegistry.luau`; update its
 IDs, features and `Updated` date when changing a game module. Browsing the catalog
 does not switch modules.
 
+In DOORS, open **Run** during a match. Both trackers start off by default.
+
+- **Track run** starts a timer at your current room. Set a goal in new rooms
+  to see the estimated time left, based on your average pace. The timer pauses
+  while spectating. Backtracking counts toward elapsed time, and progress only
+  increases when you reach a new highest room. The tab keeps five recent splits
+  and your best single-room time. A jump across several rooms counts as one
+  combined split. Set interval alerts separately from the goal notification.
+- Turn tracking off to freeze the results, or use **Restart at current room**
+  to start over. The HUD can be hidden or moved to any corner.
+- **Monitor FPS and memory** works independently. It shows FPS, current Roblox
+  memory, the observed peak and the change from the first reading. Memory is
+  sampled every five seconds when available. Set a GB threshold to get a warning
+  and use zero to disable it. A warning repeats only after usage drops at least
+  256 MB below the threshold and crosses it again.
+- **Capture snapshot** shows the hub's room resource counts on demand. Run
+  results and measurements stay local to this session.
+
 In DOORS, the existing entity bypass switches also enable next-door preparation.
 Enabled contact bypasses apply immediately to loaded rooms and newly streamed
 hitboxes, independently of the ESP/prompt queue. Enable **Bypass Giggle** (or the

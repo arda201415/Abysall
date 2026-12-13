@@ -7697,6 +7697,29 @@ end)
 
 while not Unloaded and not Globals.MainUI do task.wait() end
 if Unloaded or getgenv().Abysall ~= Session then return end
+-- Mount after unload registration and before profile loading. A missing optional
+-- display must not prevent the rest of the menu from opening.
+do
+	local Ok, Tracker = pcall(function()
+		local Source = Session.FetchModules({
+			RunTracker = "https://raw.githubusercontent.com/arda201415/Abysall/refs/heads/main/Games/Doors/RunTracker.luau",
+		}, "Preparing run tracker", 0.9, 0.9).RunTracker
+		local CreateTracker = Session.RunModule(Source, "Doors/RunTracker")
+		return CreateTracker({
+			Library = Library, Tab = Window:AddTab("Run", "timer"), Container = Container,
+			Player = LocalPlayer, Floor = Floor, RoomResources = RoomResources,
+			Frame = Services.RunService.RenderStepped,
+			ReadMemory = function() return Services.Stats:GetTotalMemoryUsageMb() end,
+			IsCurrent = function() return not Unloaded and Abysall == Session end,
+		})
+	end)
+	if Unloaded or Abysall ~= Session then
+		if Ok then Tracker:Disconnect() end
+		return
+	end
+	if Ok then Connections.RunTracker = Tracker
+	else warn("[Abysall] Run tracker unavailable: " .. tostring(Tracker)) end
+end
 Abysall.Interface.ApplySettingsTab(Window)
 Abysall.Interface.ApplyAddons(Window, "doors/doors")
 Functions.Notify({ Title = "Successfully loaded in " .. math.floor((tick() - LoadStart) * 1000) / 1000 .. " seconds." , Body = "Press '" .. tostring(Options.MenuKeybind.Value) .. "' to toggle the UI."})
