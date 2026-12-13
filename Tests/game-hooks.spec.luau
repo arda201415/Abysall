@@ -147,6 +147,8 @@ local function hookFixture(Kind, Context)
         Env.RoomResources = { Active = true, Destroy = function(Self) Self.Active = false end }
         Session.RoomResources = Env.RoomResources
         Env.SetCreakTouch, Env.RestoreCreakModels = function() end, function() end
+        Env.AutoPlaySavedWalkSpeed = {}
+        Env.AutoPlayRestoreWalkSpeed = function() end -- AutoPlay has no saved speeds in this fixture.
         Env.Services.Lighting = { FogEnd = 100 }
         local Globals = Env.Globals
         Globals.ObjectQueue, Globals.HandlingObjects, Globals.HonchoBoxes = {}, {}, {}

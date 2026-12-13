@@ -137,8 +137,10 @@ return function(Context)
 
     function Controller:Apply(Object)
         if not self.Active or not Object then return end
-        local Record = Records[Object]
-        if not InWorkspace(Object) or (Record and Record.Room and Record.Room.Parent ~= Rooms) then
+        local Record, Room = Records[Object], RoomOf(Object)
+        local IsInWorkspace = InWorkspace(Object)
+        if Record and Room and IsInWorkspace then Record.Room = Room end
+        if not IsInWorkspace or (Record and Record.Room and Record.Room.Parent ~= Rooms) then
             if Record then Restore(Object, Record) end
             Roots[Object] = nil
             return
@@ -156,7 +158,7 @@ return function(Context)
                 if self.Active and Records[Object] == Record then self:Apply(Object) end
             end)
         end
-        Record.Room = RoomOf(Object)
+        Record.Room = Room
         for Property, Original in pairs(Record.Original) do
             if not self.Active or Records[Object] ~= Record then return end
             if Desired[Property] == nil then

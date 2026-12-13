@@ -1999,6 +1999,7 @@ RoomResources = Session.RunModule(ResourceSource, "Doors/RoomResources")({
 Session.RoomResources = RoomResources
 RoomResources:AddMap(ESPBlacklist)
 RoomResources:AddMap(RoomESPOptions)
+RoomResources:AddMap(Session.ESPLibrary.Objects)
 RoomResources:AddMap(PartProperties)
 Connections.RoomESPChanged = LocalPlayer:GetAttributeChangedSignal("CurrentRoom"):Connect(function()
 	for Object, ESPOptions in pairs(RoomESPOptions) do
@@ -2681,24 +2682,38 @@ Groupboxes.Exploits_BypassRight:AddToggle("CrouchSpoof", {
 	Text = "Crouch Spoof", Default = false, Tooltip = "Makes the game think you are always crouching."
 })
 local PositionSpoofState
+Functions.RestorePositionSpoof = function()
+	local State = PositionSpoofState
+	if not State then return end
+	PositionSpoofState = nil
+	if State.Applied then
+		if State.Root.Parent == State.Character then
+			pcall(function() State.Root.CFrame = State.Root.CFrame * CFrame.new(0, 2.346, 0) end)
+		end
+		if State.Humanoid.Parent == State.Character then
+			pcall(function() State.Humanoid.HipHeight = State.HipHeight end)
+		end
+	end
+	if State.Joint and not State.JointUnsupported then
+		pcall(function() State.Joint.C1 = State.OriginalC1 end)
+	end
+end
 Functions.ApplyPositionSpoof = function(Value)
+	if Value ~= true then Functions.RestorePositionSpoof(); return true end
+	local Previous = PositionSpoofState
+	if Previous and (Previous.Character ~= LocalPlayer.Character or Previous.Root ~= RootPart
+		or Previous.Humanoid ~= Humanoid or Previous.Root.Parent ~= Previous.Character
+		or Previous.Humanoid.Parent ~= Previous.Character) then
+		Functions.RestorePositionSpoof()
+	end
 	if Floor == "Fools" or Floor == "OldHotel" then return false end
 	if not RootPart or not RootPart.Parent or not Humanoid or not Humanoid.Parent then return false end
 	if not Character or Character ~= LocalPlayer.Character then return false end
 	if RootPart.Parent ~= Character or Humanoid.Parent ~= Character then return false end
-	if not PositionSpoofState or PositionSpoofState.Root ~= RootPart then
-		PositionSpoofState = { Root = RootPart, Applied = false }
+	if not PositionSpoofState then
+		PositionSpoofState = { Root = RootPart, Humanoid = Humanoid, Character = Character, Applied = false }
 	end
 	local State = PositionSpoofState
-	Value = Value == true
-	if not Value then
-		if not State.Applied then return true end
-		RootPart.CFrame = RootPart.CFrame * CFrame.new(0, 2.346, 0)
-		Humanoid.HipHeight = State.HipHeight
-		State.Applied = false
-		return true
-	end
-
 	if not State.Applied then
 		State.HipHeight = Humanoid.HipHeight
 		RootPart.CFrame = RootPart.CFrame * CFrame.new(0, -2.346, 0)
@@ -2706,8 +2721,32 @@ Functions.ApplyPositionSpoof = function(Value)
 		local Crouch = RemotesFolder:FindFirstChild("Crouch")
 		if Crouch then Crouch:FireServer(true, true) end
 	end
+	if PositionSpoofState ~= State then return false end
 	Humanoid.HipHeight = 0.05
+	Functions.ApplyPositionSpoofJoint()
 	return true
+end
+Functions.ApplyPositionSpoofJoint = function()
+	if Floor == "Fools" or Floor == "OldHotel" or not Character then return end
+	local Torso = Character:FindFirstChild("LowerTorso")
+	local Joint = Torso and Torso:FindFirstChild("Root")
+	if not Joint or not Joint:IsA("JointInstance") then return end
+	local State = PositionSpoofState
+	if not State then return end
+	if State.Joint ~= Joint then
+		if State.Joint and not State.JointUnsupported then
+			pcall(function() State.Joint.C1 = State.OriginalC1 end)
+		end
+		State.Joint, State.OriginalC1, State.JointUnsupported = Joint, Joint.C1, false
+	end
+	if State.JointUnsupported then return end
+	local Desired = State.OriginalC1 * CFrame.new(0, -2.346, 0)
+	if Joint.C1 == Desired then return end
+	local Ok, Err = pcall(function() Joint.C1 = Desired end)
+	if not Ok then
+		State.JointUnsupported = true
+		warn("[Abysall] Position Spoof joint update failed: " .. tostring(Err))
+	end
 end
 OnChange("PositionSpoof", Functions.ApplyPositionSpoof)
 Toggles.PositionSpoof:AddKeyPicker("PositionSpoof", {
@@ -3296,10 +3335,11 @@ local function FindLiveEntitiesFolder()
 end
 
 local function WatchLiveEntitiesFolder()
-	if LiveEntitiesFolder and LiveEntitiesFolder.Parent then return true end
+	if LiveEntitiesFolder and RoomResources:IsAlive(LiveEntitiesFolder)
+		and LiveEntitiesConn and LiveEntitiesConn.Connected then return true end
 	UnhookLiveEntitiesFolder()
 	local Folder = FindLiveEntitiesFolder()
-	if typeof(Folder) ~= "Instance" then return false end
+	if typeof(Folder) ~= "Instance" or not RoomResources:IsAlive(Folder) then return false end
 	LiveEntitiesFolder = Folder
 	local Descendants = {}
 	pcall(function() Descendants = Folder:GetDescendants() end)
@@ -4675,12 +4715,6 @@ Functions.HandleCharacter = function(NewCharacter)
 
 	Globals.LastAnimationCheck = tick()
 	Globals.LastCrouchFire = tick()
-	local RootJoint = Character:FindFirstChild("LowerTorso") and Character.LowerTorso:FindFirstChild("Root")
-	Globals.OriginalC1 = (RootJoint and RootJoint:IsA("JointInstance") and RootJoint.C1) or nil
-	Globals.SpoofC1State = nil
-	Globals.SpoofC1Warned = false
-	Globals.SpoofC1Unsupported = false
-
 	local RayParams = RaycastParams.new()
 	RayParams.FilterType = Enum.RaycastFilterType.Exclude
 
@@ -4962,24 +4996,6 @@ Connections.MainHandler = Services.RunService.RenderStepped:Connect(function(Del
 				CollisionClone.CollisionCrouch.CanCollide = not (ToggleOn("NoclipToggle") or ToggleOn("VelocityManipulationToggle") or not IsCrouch)
 			else
 				RootPart.CanCollide = not (ToggleOn("NoclipToggle") or ToggleOn("VelocityManipulationToggle"))
-			end
-
-			-- Only write C1 when the spoof state actually changes: the old code
-			-- rewrote it every frame, and on rigs where the joint rejects C1 writes
-			-- ("Property is read only") that turned into a console flood.
-			local LowerTorso = Character:FindFirstChild("LowerTorso")
-			local Joint = LowerTorso and LowerTorso:FindFirstChild("Root")
-			if Joint and Joint:IsA("JointInstance") and Globals.OriginalC1 then
-				local Spoofing = ToggleOn("PositionSpoof")
-				if Globals.SpoofC1State ~= Spoofing then
-					Globals.SpoofC1State = Spoofing
-					local Desired = Spoofing and (Globals.OriginalC1 * CFrame.new(0, -2.346, 0)) or Globals.OriginalC1
-					local Ok, Err = pcall(function() Joint.C1 = Desired end)
-					if not Ok and not Globals.SpoofC1Warned then
-						Globals.SpoofC1Warned = true
-						warn("[Abysall] Position Spoof: this rig rejects C1 writes (" .. tostring(Err) .. ")")
-					end
-				end
 			end
 
 		local SpoofY = ToggleOn("PositionSpoof") and 2.328 or 0.18
@@ -5963,6 +5979,7 @@ Connections.RoomQueueHandler = CurrentRooms.ChildAdded:Connect(function(Room)
 	-- Its old lifetime has been released; initialize the returned sources again.
 	Functions.QueueObject(Room)
 	for _, Object in ipairs(Room:GetDescendants()) do Functions.QueueObject(Object) end
+	if ToggleOn("LiveEntitiesESPToggle") then WatchLiveEntitiesFolder() end
 end)
 
 do
@@ -6082,7 +6099,7 @@ Globals.AutoPlayState = ""
 
 local AUTOPLAY_FIGURE_DISTANCE = 60
 local AUTOPLAY_WALKSPEED = 16
-local AutoPlaySavedWalkSpeed = nil
+local AutoPlaySavedWalkSpeed = setmetatable({}, { __mode = "k" })
 
 local function AutoPlayChar()
 	local Model = LocalPlayer.Character
@@ -6115,6 +6132,7 @@ local function AutoPlayGetToggle()
 end
 
 local function AutoPlayOn()
+	if Globals.AutoPlayThread and Globals.AutoPlayThread ~= coroutine.running() then return false end
 	if Unloaded or getgenv().Abysall ~= Session then
 		Globals.AutoPlayRunning = false
 		return false
@@ -6162,26 +6180,22 @@ local function AutoPlayEnsureWalkSpeed()
 	local Model = AutoPlayChar()
 	local Hum = Model and Model:FindFirstChildOfClass("Humanoid")
 	if not Hum then return end
-	if AutoPlaySavedWalkSpeed == nil then
-		AutoPlaySavedWalkSpeed = Hum.WalkSpeed
-	end
 	if Hum.WalkSpeed < 1 then
+		if AutoPlaySavedWalkSpeed[Hum] == nil then AutoPlaySavedWalkSpeed[Hum] = Hum.WalkSpeed end
 		pcall(function() Hum.WalkSpeed = AUTOPLAY_WALKSPEED end)
 		AutoPlayLog("WalkSpeed 0 idi, " .. AUTOPLAY_WALKSPEED .. " yapildi")
 	end
 end
 
 local function AutoPlayRestoreWalkSpeed()
-	local Model = AutoPlayChar()
-	local Hum = Model and Model:FindFirstChildOfClass("Humanoid")
-	if Hum and AutoPlaySavedWalkSpeed ~= nil then
-		pcall(function() Hum.WalkSpeed = AutoPlaySavedWalkSpeed end)
+	for Hum, Speed in pairs(AutoPlaySavedWalkSpeed) do
+		pcall(function() Hum.WalkSpeed = Speed end)
+		AutoPlaySavedWalkSpeed[Hum] = nil
 	end
-	AutoPlaySavedWalkSpeed = nil
 end
 
 local function AutoPlayPivot(Target)
-	if type(Target) ~= "Instance" then return false end
+	if typeof(Target) ~= "Instance" then return false end
 	local Model = AutoPlayChar()
 	if not Model then return false end
 	if Target:IsA("Model") then
@@ -6194,6 +6208,7 @@ local function AutoPlayPivot(Target)
 end
 
 -- Auto Rooms ile ayni yontem: PathfindingService ile yol hesapla, Humanoid:MoveTo ile yuru
+local AutoPlayAvoidFigure
 local function AutoPlayWalkTo(Position, Timeout)
 	local Hum, HRP = AutoPlayParts()
 	if not Hum or not HRP then
@@ -6227,16 +6242,12 @@ local function AutoPlayWalkTo(Position, Timeout)
 	if Path then Path:Destroy() end
 	if not Computed or #Waypoints == 0 then
 		AutoPlayLog("path yok, dogrudan MoveTo")
-		local Ok = pcall(function() Hum:MoveTo(Position) end)
-		if not Ok then return false end
-		return AutoPlayWait(Timeout or 5)
+		Waypoints = { { Position = Position } }
 	end
 	AutoPlayLog("waypoint=" .. #Waypoints)
 
 	local StartTick = tick()
 	for _, Waypoint in ipairs(Waypoints) do
-		local MoveOk = pcall(function() Hum:MoveTo(Waypoint.Position) end)
-		if not MoveOk then return false end
 		local Arrived = false
 		while not Arrived do
 			if not AutoPlayOn() then return false end
@@ -6247,6 +6258,12 @@ local function AutoPlayWalkTo(Position, Timeout)
 				AutoPlayLog("zaman asimi, kalan=" .. math.floor((Waypoint.Position - HRP.Position).Magnitude))
 				return false
 			end
+			if AutoPlayAvoidFigure() then
+				task.wait(0.1)
+				continue
+			end
+			local MoveOk = pcall(function() Hum:MoveTo(Waypoint.Position) end)
+			if not MoveOk then return false end
 			local Flat = Vector3.new(Waypoint.Position.X, HRP.Position.Y, Waypoint.Position.Z)
 			if (Flat - HRP.Position).Magnitude < 4 then
 				Arrived = true
@@ -6259,7 +6276,7 @@ local function AutoPlayWalkTo(Position, Timeout)
 end
 
 local function AutoPlayWalkToInstance(Target, Timeout)
-	if type(Target) ~= "Instance" then
+	if typeof(Target) ~= "Instance" then
 		AutoPlayLog("hedef gecersiz: " .. typeof(Target))
 		return false
 	end
@@ -6296,7 +6313,7 @@ local function AutoPlayNearestFigure()
 end
 
 -- Figure mesafesi korunur, hiz degistirilmez (sadece geri cekilme)
-local function AutoPlayAvoidFigure()
+AutoPlayAvoidFigure = function()
 	local Hum, MyPart = AutoPlayParts()
 	if not Hum or not MyPart then return false end
 	local Part, Distance = AutoPlayNearestFigure()
@@ -6316,7 +6333,7 @@ end
 
 local function AutoPlayFirePromptIn(Room, Predicate, Limit)
 	local Fired = 0
-	if type(Room) ~= "Instance" then return 0 end
+	if typeof(Room) ~= "Instance" then return 0 end
 	for _, Descendant in ipairs(Room:GetDescendants()) do
 		if not AutoPlayOn() then break end
 		if Descendant:IsA("ProximityPrompt") and (not Predicate or Predicate(Descendant)) then
@@ -6372,7 +6389,7 @@ local function AutoPlayBreaker(Room)
 	if not AutoPlayWait(0.5) then return false end
 
 	local Breaker = nil
-	if type(Room) == "Instance" then
+	if typeof(Room) == "Instance" then
 		Breaker = Room:FindFirstChild("ElevatorBreaker", true)
 	end
 	if not Breaker then
@@ -6459,6 +6476,21 @@ local function AutoPlayNextRoom()
 	return true
 end
 
+Functions.StopAutoPlay = function()
+	Globals.AutoPlayRunning = false
+	local Thread = Globals.AutoPlayThread
+	Globals.AutoPlayThread = nil
+	if Thread and Thread ~= coroutine.running() and coroutine.status(Thread) ~= "dead" then
+		pcall(task.cancel, Thread)
+	end
+	if Thread then
+		local Hum, Root = AutoPlayParts()
+		if Hum and Root then pcall(function() Hum:MoveTo(Root.Position) end) end
+	end
+	Globals.AutoPlayState = ""
+	AutoPlayRestoreWalkSpeed()
+end
+
 local function AutoPlayRun()
 	if Globals.AutoPlayRunning then return end
 	Globals.AutoPlayRunning = true
@@ -6466,7 +6498,7 @@ local function AutoPlayRun()
 	AutoPlayLog("karakter=" .. tostring(AutoPlayChar()))
 	AutoPlayNotify("baslatildi")
 
-	task.spawn(function()
+	local Thread = coroutine.create(function()
 		local LastRoom = -1
 		while AutoPlayOn() and Globals.AutoPlayRunning do
 			local StepOk, StepErr = pcall(function()
@@ -6481,6 +6513,7 @@ local function AutoPlayRun()
 						local Names = { UnlockPrompt = true, SkullPrompt = true, LockPrompt = true, ThingToEnable = true, FusesPrompt = true }
 						return Names[Prompt.Name] == true
 					end, 3)
+					if not AutoPlayOn() then return end
 
 					if Number ~= LastRoom then
 						LastRoom = Number
@@ -6502,19 +6535,22 @@ local function AutoPlayRun()
 				if not AutoPlayWait(1) then break end
 			end
 		end
+		if Globals.AutoPlayThread ~= coroutine.running() then return end
 		Globals.AutoPlayRunning = false
 		Globals.AutoPlayState = ""
+		Globals.AutoPlayThread = nil
 		AutoPlayRestoreWalkSpeed()
 		AutoPlayNotify("durdu")
 	end)
+	Globals.AutoPlayThread = Thread
+	task.spawn(Thread)
 end
 
 OnChange("AutoPlay", function(Value)
 	if Value then
 		AutoPlayRun()
 	else
-		Globals.AutoPlayRunning = false
-		AutoPlayRestoreWalkSpeed()
+		Functions.StopAutoPlay()
 	end
 end)
 local PromptCooldown = setmetatable({}, { __mode = "k" })
@@ -6598,8 +6634,8 @@ local AutoInteractBlacklist = {
 local TriggerDebounce = false
 
 Functions.TriggerPrompt = function(Prompt)
-	if AutoInteractBlacklist[Prompt.Name] then return end
 	if not Prompt or not Prompt.Parent then return end
+	if AutoInteractBlacklist[Prompt.Name] then return end
 	if TriggerDebounce then return end
 
 	local ParentItem = Functions.HasItem(Prompt.Parent.Name)
@@ -7390,6 +7426,9 @@ Connections.Cleaner = Services.RunService.Heartbeat:Connect(function()
 	LastClean = tick()
 
 	RoomResources:Sweep()
+	if LiveEntitiesFolder and not RoomResources:IsAlive(LiveEntitiesFolder) then
+		UnhookLiveEntitiesFolder()
+	end
 	if Globals.RoomsAutoWalkOwner and not RoomResources:IsAlive(Globals.RoomsAutoWalkOwner) then
 		Globals.RoomsAutoWalkActive, Globals.RoomsAutoWalkOwner = false, nil
 	end
@@ -7472,6 +7511,9 @@ end)
 Library:OnUnload(function()
 	Unloaded = true
 	Globals.AutoPlayRunning = false
+	local AutoPlaySpeedRestored = Humanoid and AutoPlaySavedWalkSpeed[Humanoid] ~= nil
+	if Functions.StopAutoPlay then Functions.StopAutoPlay() end
+	AutoPlayRestoreWalkSpeed()
 	Globals.RoomsAutoWalkActive = false
 	ForgetRunning = false
 	if RoomResources then RoomResources:Destroy() end
@@ -7483,7 +7525,8 @@ Library:OnUnload(function()
 	Globals.InfiniteItemsUnloaded = true
 	if Functions.InfiniteItems then Functions.InfiniteItems:Destroy() end
 	Functions.RestoreInfinitePromptHolds()
-	-- Leave later hooks installed; detach only this session's behavior.
+	-- Never replace a later addon hook. Only detach this session's behavior;
+	-- permanent forwarders retain their originals and are reused on reload.
 	DetachDoorsHooks()
 	Functions.StopVelocityManipulation()
 	pcall(function() Functions.ApplyPositionSpoof(false) end)
@@ -7531,8 +7574,10 @@ Library:OnUnload(function()
 	end
 	Services.Lighting.FogEnd = Globals.OldFog
 
-	local Vignette = Globals.MainUI:FindFirstChild("HideVignette") or Globals.MainUI.MainFrame:FindFirstChild("HideVignette")
-	if Vignette then Vignette.Image = "rbxassetid://6100076320" end
+	if Globals.MainUI then
+		local Vignette = Globals.MainUI:FindFirstChild("HideVignette") or Globals.MainUI.MainFrame:FindFirstChild("HideVignette")
+		if Vignette then Vignette.Image = "rbxassetid://6100076320" end
+	end
 
 	local ModuleRestores = {
 		Screech = "Screech", Glitch = "Glitch", Shade = "Shade",
@@ -7542,10 +7587,10 @@ Library:OnUnload(function()
 		if Modules[Key] then Modules[Key].Name = OriginalName end
 	end
 
-	FakeEvents.Screech:Destroy()
-	FakeEvents.Screech_Real.Parent = RemotesFolder
-	FakeEvents.Shade:Destroy()
-	FakeEvents.Shade_Real.Parent = RemotesFolder
+	if FakeEvents.Screech then pcall(function() FakeEvents.Screech:Destroy() end) end
+	if FakeEvents.Screech_Real then pcall(function() FakeEvents.Screech_Real.Parent = RemotesFolder end) end
+	if FakeEvents.Shade then pcall(function() FakeEvents.Shade:Destroy() end) end
+	if FakeEvents.Shade_Real then pcall(function() FakeEvents.Shade_Real.Parent = RemotesFolder end) end
 
 	if FakeEvents.A90_Real then
 		FakeEvents.A90:Destroy()
@@ -7576,25 +7621,27 @@ Library:OnUnload(function()
 		end
 	end
 
-	Character:SetAttribute("CanJump",  OldJump)
-	Character:SetAttribute("CanSlide", OldSlide)
+	if Character then
+		Character:SetAttribute("CanJump",  OldJump)
+		Character:SetAttribute("CanSlide", OldSlide)
+	end
 
 	-- ESPLibrary:Unload disposes its own tracked objects; walking the entire
 	-- world here used to create thousands of unnecessary cleanup coroutines.
 
-	Humanoid.WalkSpeed  = Functions.GetCurrentSpeed()
-	Humanoid.JumpPower  = 5
-	Humanoid.HipHeight  = 2.367
-
-	local BaseY = 0.18
-	Collision.Position          = RootPart.Position + Vector3.new(0, BaseY, 0)
-	CollisionPart.Position      = RootPart.Position + Vector3.new(0, BaseY, 0)
-	CollisionPartClone.Position = RootPart.Position + Vector3.new(0, BaseY, 0)
-
-	if Character:FindFirstChild("LowerTorso") and Character.LowerTorso:FindFirstChild("Root") and Globals.OriginalC1 then
-		pcall(function() Character.LowerTorso.Root.C1 = Globals.OriginalC1 end)
+	if Humanoid then
+		if not AutoPlaySpeedRestored then Humanoid.WalkSpeed = Functions.GetCurrentSpeed() end
+		Humanoid.JumpPower  = 5
 	end
-	if Collision:FindFirstChild("CollisionCrouch") then
+
+	if Collision and CollisionPart and CollisionPartClone and RootPart then
+		local BaseY = 0.18
+		Collision.Position          = RootPart.Position + Vector3.new(0, BaseY, 0)
+		CollisionPart.Position      = RootPart.Position + Vector3.new(0, BaseY, 0)
+		CollisionPartClone.Position = RootPart.Position + Vector3.new(0, BaseY, 0)
+	end
+
+	if Collision and RootPart and Collision:FindFirstChild("CollisionCrouch") then
 		Collision.CollisionCrouch.Position = RootPart.Position + Vector3.new(0, -0.982, 0)
 	end
 

@@ -374,6 +374,70 @@ test("non-destroy streaming cleanup does not depend on per-object AncestryChange
     F:AssertDestroyed()
 end)
 
+for _, Deferred in ipairs({ false, true }) do
+    test((Deferred and "deferred" or "immediate") .. " room transfer survives source archive and restores on destination detach", function()
+        local F = fixture()
+        local Storage = F:Node("Folder", "InactiveRooms", F.World)
+        local Source = F:Node("Model", "0", F.Rooms)
+        local Destination = F:Node("Model", "1", F.Rooms)
+        local Hazard = F:Node("Model", "SeekFloodline", Source)
+        local Hit = F:Node("Part", "Hitbox", Hazard, { CanCollide = false })
+        F.Scheduler:Flush()
+        assert(not Hit.CanTouch and Hit.CanCollide and Hit:ListenerCount() == 3)
+        F.SuppressAncestry = Deferred
+        Hazard.Parent = Destination
+        F.SuppressAncestry = false
+        if Deferred then
+            for _, Callback in ipairs(Hit.AncestryChanged:Callbacks()) do F.Scheduler.Task.defer(Callback) end
+        end
+        Source.Parent = Storage
+        assert(not Hit.CanTouch and Hit.CanCollide, "Source archive restored a hazard in a loaded destination")
+        F.Scheduler:Flush()
+        assert(not Hit.CanTouch and Hit.CanCollide, "Queued ancestry restored a hazard in a loaded destination")
+        local Stats = F.Controller:GetStats()
+        assert(Stats.Records == 1 and Stats.ObjectConnections == 3 and Hit:ListenerCount() == 3,
+            "Transfer released the record or duplicated its listeners")
+        for _ = 1, 3 do
+            Hit.CanTouch, Hit.CanCollide = true, false
+            assert(not Hit.CanTouch and Hit.CanCollide, "Transferred hazard property drift was not repaired")
+        end
+        Destination.Parent = nil
+        assert(Hit.CanTouch and not Hit.CanCollide and Hit:ListenerCount() == 0,
+            "Destination detach lost the game originals or retained listeners")
+        F:AssertEmpty()
+        F.Controller:Destroy()
+        F:AssertDestroyed()
+    end)
+end
+
+test("transfer into an archived destination restores originals and cannot promote its hazards", function()
+    local F = fixture()
+    local Storage = F:Node("Folder", "InactiveRooms", F.World)
+    local Source = F:Node("Model", "0", F.Rooms)
+    local Destination = F:Node("Model", "1", F.Rooms)
+    local Hazard = F:Node("Model", "SeekFloodline", Source)
+    local Hit = F:Node("Part", "Hitbox", Hazard, { CanCollide = false })
+    assert(not Hit.CanTouch and Hit.CanCollide)
+    Destination.Parent = Storage
+    Hazard.Parent = Destination
+    assert(Hit.CanTouch and not Hit.CanCollide and Hit:ListenerCount() == 0)
+    F.Controller:Apply(Hit)
+    F.Controller:Observe(Hazard)
+    F.Controller:Scan(Destination)
+    F.Controller:Refresh()
+    F.Scheduler:Flush()
+    assert(Hit.CanTouch and not Hit.CanCollide and Hit:ListenerCount() == 0,
+        "An archived destination was promoted back into protection")
+    F:AssertEmpty()
+    Destination.Parent = F.Rooms
+    assert(not Hit.CanTouch and Hit.CanCollide and Hit:ListenerCount() == 3)
+    Destination.Parent = nil
+    assert(Hit.CanTouch and not Hit.CanCollide and Hit:ListenerCount() == 0)
+    F:AssertEmpty()
+    F.Controller:Destroy()
+    F:AssertDestroyed()
+end)
+
 test("individual subtree departure, property drift, toggle-off and safe reparent restore originals", function()
     local F = fixture()
     local Room = F:Room(0)

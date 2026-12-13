@@ -64,6 +64,15 @@ can read the equipped tool first. The last eight local timing reports are availa
 in `getgenv().Abysall.InfiniteItems.History`; failures also print a compact F9 trace.
 These reports record client events and do not prove the server's processing order.
 
+DOORS Auto Play validates Roblox Instances with `typeof`, cancels its worker on
+toggle-off or unload, and restores WalkSpeed separately for each Humanoid.
+Waypoint movement rechecks Figure's 60-stud withdrawal distance while walking.
+Position Spoof tracks each root joint's original C1, repairs overwritten values,
+and restores the captured rig when disabled or when the character changes.
+Room cleanup also follows nested ESP targets and reconnects streamed LiveEntities
+folders when their rooms return. Moving a protected hitbox between loaded rooms
+retains its active protection until that destination leaves or the switch is disabled.
+
 DOORS **Velocity Manipulation** uses **V** to toggle forward movement at the
 selected speed. Both methods hold altitude while collisions are disabled;
 **Pivot** advances in small steps based on frame time. Fly, hiding, cutscenes and

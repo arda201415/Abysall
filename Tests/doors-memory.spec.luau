@@ -26,10 +26,12 @@ local Movement = section(Main, "Functions.RoomsAutoWalk = {}", "\nGroupboxes.Flo
 local PromptHolds = section(Main, "Functions.IsInfiniteItemPrompt =", "\nlocal function GetHiddenContainer")
 local RoomCaches = section(Main, "local DroneWalkedIntoParents, DroneMovedConn =", "\nlocal TpNextDoorThread =")
 local Water = section(Main, 'OnChange("BypassWater",', "\nFunctions.GetNextClosedDoor =")
+local LiveEntities = section(Main, "local LiveEntitiesSeen =", '\nOnChange("DoorESPToggle",')
 local DoorChanges = section(Main, 'OnChange("DoorESPToggle",', '\nOnChange("HidingSpotESPToggle",')
 local Handle = section(Main, "Functions.HandleObject = function(Object)", "\nConnections.PromptAnimationFixer1 =")
 local Queue = section(Main, "Globals.ObjectQueue = {}", "\ndo\n\tlocal InitialDescendants")
 local Added = section(Main, "Connections.InstanceHandler =", "\nfor _, Player in Services.Players:GetPlayers()")
+local EntitySpawns = section(Main, "local RusherAliases =", "\nlocal LastClean =")
 local Cleaner = section(Main, "local LastClean = tick()", "\nlocal LastPromptFix =")
 local Unload = section(Main, "Library:OnUnload(function()", "\nend)") .. "\nend)"
 
@@ -240,8 +242,10 @@ local function fixture()
     local F = { S = scheduler(), Functions = {}, Globals = {}, Connections = {}, Toggles = {}, Changes = {} }
     local S = F.S
     function F:Node(Class, Name, Parent) return instance(S, Class, Name, Parent) end
-    F.World = F:Node("Workspace", "Workspace")
-    F.Lighting = F:Node("Lighting", "Lighting")
+    F.Game = F:Node("DataModel", "game")
+    F.World = F:Node("Workspace", "Workspace", F.Game)
+    F.Lighting = F:Node("Lighting", "Lighting", F.Game)
+    F.ReplicatedStorage = F:Node("ReplicatedStorage", "ReplicatedStorage", F.Game)
     F.Lighting.FogEnd = 100
     F.Rooms, F.Player = F:Node("Folder", "CurrentRooms", F.World), F:Node("Player", "Player")
     F.Heartbeat, F.Render = signal(S), signal(S)
@@ -253,15 +257,16 @@ local function fixture()
     F.Globals.DroneStampedeState = { CachedClockLabels = {}, CachedTimeValues = {}, CachedArchivesClocks = {} }
     -- ESP's public contract: color updates do not register unseen objects;
     -- ordinary RemoveESP retains an updatable fading entry, ForgetESP cannot.
-    F.ESP = { Active = {}, ColorTable = {}, Forgotten = {} }
+    F.ESP = { Active = {}, ColorTable = {}, Objects = {}, Forgotten = {} }
     function F.ESP:AddESP(Options)
         if self.Active[Options.Object] then return end
         self.Active[Options.Object] = table.clone(Options)
         self.ColorTable[Options.Object] = Options.Color
+        self.Objects[Options.Object] = Options.Object
     end
     function F.ESP:RemoveESP(Object) self.Active[Object] = nil end
     function F.ESP:ForgetESP(Object)
-        self.Active[Object], self.ColorTable[Object] = nil, nil
+        self.Active[Object], self.ColorTable[Object], self.Objects[Object] = nil, nil, nil
         self.Forgotten[Object] = true
     end
     function F.ESP:UpdateObjectColor(Object, Value)
@@ -269,10 +274,16 @@ local function fixture()
         self.ColorTable[Object] = Value
         if self.Active[Object] then self.Active[Object].Color = Value end
     end
-    function F.ESP:Unload() table.clear(self.Active); table.clear(self.ColorTable) end
+    function F.ESP:Unload()
+        table.clear(self.Active)
+        table.clear(self.ColorTable)
+        table.clear(self.Objects)
+    end
     local Option = { Value = "red" }
     function Option:OnChanged(Fn) self.Callback = Fn; Fn(self.Value) end
-    F.Options = { DoorESPColor = Option, ShowSeekPathColor = { Value = "cyan" } }
+    F.Options = { DoorESPColor = Option, LiveEntitiesESPColor = table.clone(Option),
+        EntityESPColor = { Value = "red" }, EntityESPOptions = { Value = { Monument = true } },
+        EntityList = { Value = {} }, ShowSeekPathColor = { Value = "cyan" } }
     F.Session = { ESPLibrary = F.ESP, FetchModules = function() return { RoomResources = Resources } end }
     F.GlobalEnv = { Abysall = F.Session }
     for _, Key in ipairs({ "DoorESPToggle", "DoorReachToggle", "ShowSeekPathToggle" }) do F.Toggles[Key] = { Value = true } end
@@ -289,7 +300,8 @@ local function fixture()
         NumberSequence = Sequence, NumberSequenceKeypoint = Sequence,
         Services = { Workspace = F.World, RunService = { Heartbeat = F.Heartbeat, RenderStepped = F.Render }, Lighting = F.Lighting },
         CurrentRooms = F.Rooms, LocalPlayer = F.Player, Session = F.Session, Abysall = F.Session,
-        getgenv = function() return F.GlobalEnv end, game = F.World, Floor = "Hotel", ItemNames = {}, HidingSpotLabels = {},
+        getgenv = function() return F.GlobalEnv end, game = F.Game, Floor = "Hotel", ItemNames = {}, HidingSpotLabels = {},
+        Entities = { MonumentEntity = { Alias = "Monument" } }, EntityESPLabels = {}, TrackCreakModel = function() end,
         Functions = F.Functions, Globals = F.Globals, Connections = F.Connections, ESPConnections = {},
         PartProperties = {}, RoomProtection = { Observe = function() end },
         Options = F.Options, Toggles = F.Toggles,
@@ -297,8 +309,10 @@ local function fixture()
         OnChange = function(Key, Fn) F.Changes[Key] = Fn end,
         Library = { OnUnload = function(_, Fn) F.UnloadCallback = Fn end },
         CreakModels = {}, CreakTouchState = {}, Modules = {}, FakeEvents = {}, FakePrompts = {},
-        DupeDoorWatchers = {}, LiveEntitiesSeen = {}, PromptCooldown = {}, PromptsToFire = {},
+        DupeDoorWatchers = {}, PromptCooldown = {}, PromptsToFire = {},
         RestoreCreakModels = function() end, DetachDoorsHooks = function() end,
+        AutoPlaySavedWalkSpeed = {},
+        AutoPlayRestoreWalkSpeed = function() end, -- AutoPlay has no saved speeds in this fixture.
     }, { __index = Base })
     F.Session.RunModule = function(Text, Name) return setfenv(assert(loadstring(Text, Name)), Env)() end
     for _, Name in ipairs({ "RestoreInfinitePromptHolds", "StopVelocityManipulation", "ApplyPositionSpoof" }) do
@@ -307,11 +321,14 @@ local function fixture()
     F.Functions.GetMinecart = function() return nil end
     F.Functions.Notify = function() end
     local Chunk = "local Unloaded = false\nlocal RoomResources\n" .. Objects .. PromptHolds .. NotificationWait .. ESP .. Fog .. Init
-        .. RoomCaches .. Water .. DoorChanges .. Movement .. Handle .. Queue .. Added .. Cleaner .. Unload
-        .. "\nreturn { Objects = Objects, Manager = RoomResources, RoomOptions = RoomESPOptions, Blacklist = ESPBlacklist, NodeOwners = RoomNodeOwners, WaterParts = WaterParts }"
+        .. RoomCaches .. Water .. LiveEntities .. DoorChanges .. Movement .. Handle .. Queue .. Added .. EntitySpawns .. Cleaner .. Unload
+        .. "\nreturn { Objects = Objects, Manager = RoomResources, RoomOptions = RoomESPOptions, Blacklist = ESPBlacklist,"
+        .. " NodeOwners = RoomNodeOwners, WaterParts = WaterParts, LiveEntitiesSeen = LiveEntitiesSeen,"
+        .. " LiveEntitiesState = function() return LiveEntitiesFolder, LiveEntitiesConn end }"
     local Actual = setfenv(assert(loadstring(Chunk, "Doors/memory-runtime")), Env)()
     F.Objects, F.M, F.RoomOptions, F.Blacklist = Actual.Objects, Actual.Manager, Actual.RoomOptions, Actual.Blacklist
     F.Env, F.NodeOwners, F.WaterParts = Env, Actual.NodeOwners, Actual.WaterParts
+    F.LiveEntitiesSeen, F.LiveEntitiesState = Actual.LiveEntitiesSeen, Actual.LiveEntitiesState
     function F:Room(Name) return self:Node("Model", Name or "1", self.Rooms) end
     function F:Beat(Delta) S:Advance(Delta or 0.6); self.Heartbeat:Fire(Delta or 0.6) end
     function F:Draw() self.Render:Fire(); assert(self.Globals.HandleErrors == 0, self.Globals.HandleErrorLast) end
@@ -370,7 +387,7 @@ local function movementFixture()
         table.insert(F.Paths, Path)
         return Path
     end }
-    F.World.GetService = function(_, Name)
+    F.Game.GetService = function(_, Name)
         assert(Name == "PathfindingService")
         return E.Services.PathfindingService
     end
@@ -453,6 +470,107 @@ check("room sweeps forget ESP and prune strong room options while retaining load
     assert(F.ESP.Forgotten[Old] and #F.Objects.Items == 1 and F.Objects.Items[1] == Peer)
     assert(F.RoomOptions[Peer] and F.M:IsAlive(Peer))
     F:Unload()
+end)
+
+check("real Monument spawns forget nested ESP targets in Workspace and ReplicatedStorage archives", function()
+    for _, InWorkspace in ipairs({ true, false }) do
+        local F = fixture()
+        F:SetToggle("EntityESPToggle", true)
+        local Room, PeerRoom = F:Room(), F:Room("2")
+        local Entity = F:Node("Model", "MonumentEntity")
+        local Top = F:Node("Part", "Top", Entity)
+        Entity.PrimaryPart = Top
+        Entity.Parent = F.World
+        Entity.Parent = Room
+        F.S:Advance(0.1)
+        local Peer = F:Node("Part", "Peer", PeerRoom)
+        F.Functions.AddESP({ Object = Peer, Text = "Peer", Color = "blue" }, false)
+        assert(F.Objects.Entities[1] == Entity and F.ESP.Objects[Top] == Top, "Monument spawn did not register its nested target")
+        assert(F.ESP.Objects[Entity] == nil and F.RoomOptions[Top] == nil)
+        Room.Parent = F:Node("Folder", "Archive", InWorkspace and F.World or F.ReplicatedStorage)
+        F.M:Sweep()
+        assert(Top:IsDescendantOf(F.Env.game) and Top:IsDescendantOf(F.World) == InWorkspace)
+        assert(F.ESP.Forgotten[Top] and F.ESP.Active[Top] == nil, "Nested ESP survived its room lifetime")
+        assert(F.ESP.Objects[Top] == nil and F.ESP.ColorTable[Top] == nil and #F.Objects.Entities == 0)
+        assert(F.ESP.Active[Peer] and F.ESP.Objects[Peer] == Peer and not F.ESP.Forgotten[Peer])
+        assert(Top.Parent == Entity and Entity.Parent == Room and Top.DestroyCount == 0)
+        assert(Entity.DestroyCount == 0 and Room.DestroyCount == 0 and Peer.DestroyCount == 0)
+        F:Unload()
+        assert(next(F.ESP.Objects) == nil)
+    end
+end)
+
+check("the real LiveEntities watcher replaces a retired folder before the cleaner runs", function()
+    local F = fixture()
+    local Room = F:Room()
+    local Folder = F:Node("Folder", "LiveEntities", Room)
+    local Old = F:Node("Model", "Old", Folder)
+    F:SetToggle("LiveEntitiesESPToggle", true)
+    local Cached, Connection = F.LiveEntitiesState()
+    assert(Cached == Folder and Connection.Connected and F.ESP.Active[Old])
+    Room.Parent = F:Node("Folder", "Archive", F.World)
+    assert(Folder.Parent == Room and not Connection.Connected and F.LiveEntitiesState() == Folder)
+    local Replacement = F:Node("Folder", "LiveEntities")
+    local Existing = F:Node("Model", "Existing", Replacement)
+    Replacement.Parent = F.World
+    local Latest = F:Node("Model", "Latest", Replacement)
+    for _ = 1, 5 do F.Changes.LiveEntitiesESPToggle(true) end
+    assert(F.LiveEntitiesState() == Replacement and Replacement.DescendantAdded.Created == 1)
+    assert(F.ESP.Active[Existing] and F.ESP.Active[Latest] and #F.Objects.LiveEntities == 2)
+    assert(F.LiveEntitiesSeen[Old] == nil and F.ESP.Forgotten[Old] and Folder.DescendantAdded:Count() == 0)
+    F:Unload()
+    assert(Replacement.DescendantAdded:Count() == 0 and Latest.Destroying:Count() == 0 and Existing.Destroying:Count() == 0)
+    assert(F.World.DescendantAdded:Count() == 0 and next(F.LiveEntitiesSeen) == nil and F.M:GetStats().Connections == 0)
+    assert(Room.DestroyCount == 0 and Old.DestroyCount == 0 and Replacement.DestroyCount == 0)
+end)
+
+check("a loaded LiveEntities folder reconnects once when its cached listener is disconnected", function()
+    local F = fixture()
+    local Folder = F:Node("Folder", "LiveEntities", F.World)
+    local Existing = F:Node("Model", "Existing", Folder)
+    F:SetToggle("LiveEntitiesESPToggle", true)
+    local _, Previous = F.LiveEntitiesState()
+    Previous:Disconnect()
+    for _ = 1, 5 do F.Changes.LiveEntitiesESPToggle(true) end
+    local Cached, Connection = F.LiveEntitiesState()
+    assert(Cached == Folder and Connection.Connected and Connection ~= Previous)
+    assert(Folder.DescendantAdded.Created == 2 and Folder.DescendantAdded:Count() == 1)
+    local Latest = F:Node("Model", "Latest", Folder)
+    assert(F.ESP.Active[Existing] and F.ESP.Active[Latest] and #F.Objects.LiveEntities == 2)
+    F:Unload()
+    assert(Folder.DescendantAdded:Count() == 0 and Existing.Destroying:Count() == 0 and Latest.Destroying:Count() == 0)
+    assert(F.M:GetStats().Connections == 0 and next(F.LiveEntitiesSeen) == nil)
+end)
+
+check("the cleaner releases the private LiveEntities cache and the room queue rebinds an internal return once", function()
+    local F = fixture()
+    local Room = F:Room()
+    local Folder = F:Node("Folder", "LiveEntities", Room)
+    local Entity = F:Node("Model", "Resident", Folder)
+    F:SetToggle("LiveEntitiesESPToggle", true)
+    local _, Previous = F.LiveEntitiesState()
+    Room.Parent = F:Node("Folder", "Archive", F.World)
+    F:Beat()
+    local Cached, Connection = F.LiveEntitiesState()
+    assert(Cached == nil and Connection == nil and not Previous.Connected, "Cleaner retained the retired folder or connection")
+    assert(next(F.LiveEntitiesSeen) == nil and #F.Objects.LiveEntities == 0 and F.ESP.Forgotten[Entity])
+    local Additions = 0
+    local Observer = F.World.DescendantAdded:Connect(function(Object)
+        if Object == Room or Object == Folder or Object == Entity then Additions += 1 end
+    end)
+    Room.Parent = F.Rooms
+    F:Draw()
+    Cached, Connection = F.LiveEntitiesState()
+    assert(Additions == 0 and Cached == Folder and Connection.Connected and Connection ~= Previous)
+    assert(F.ESP.Active[Entity] and F.LiveEntitiesSeen[Entity] and #F.Objects.LiveEntities == 1)
+    for _ = 1, 5 do F.Changes.LiveEntitiesESPToggle(true) end
+    assert(Folder.DescendantAdded.Created == 2 and Folder.DescendantAdded:Count() == 1)
+    local Latest = F:Node("Model", "Latest", Folder)
+    assert(F.ESP.Active[Latest] and #F.Objects.LiveEntities == 2)
+    Observer:Disconnect(); F:Unload()
+    assert(Folder.DescendantAdded:Count() == 0 and Entity.Destroying:Count() == 0 and Latest.Destroying:Count() == 0)
+    assert(F.World.DescendantAdded:Count() == 0 and F.Rooms.ChildAdded:Count() == 0 and F.Heartbeat:Count() == 0)
+    assert(next(F.LiveEntitiesSeen) == nil and next(F.ESP.Objects) == nil and Room.DestroyCount == 0 and Entity.DestroyCount == 0)
 end)
 
 check("real Door handler stops heartbeat and removes helpers on nonnil-parent room detach", function()

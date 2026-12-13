@@ -19,16 +19,32 @@ return function(Context)
         end
     end
 
+    local function itemOwns(Item, Object)
+        while Object and Object ~= Item do
+            if Object:IsA("Tool") then return false end
+            Object = Object.Parent
+        end
+        return Object == Item
+    end
+
     local function position(Object)
-        if Object:IsA("BasePart") then return Object.Position end
+        if Object:IsA("BasePart") then return Object.Position, Object end
         -- Use replicated physical geometry; an empty Model/Tool pivot alone
         -- does not confirm the dropped item's location.
         local Part = Object:IsA("Model") and Object.PrimaryPart or nil
-        if not Part then
+        if not Part or not itemOwns(Object, Part) then
             local Handle = Object:FindFirstChild("Handle")
-            Part = Handle and Handle:IsA("BasePart") and Handle or Object:FindFirstChildWhichIsA("BasePart", true)
+            Part = Handle and Handle:IsA("BasePart") and Handle or nil
+            if not Part then
+                for _, Descendant in ipairs(Object:GetDescendants()) do
+                    if Descendant:IsA("BasePart") and itemOwns(Object, Descendant) then
+                        Part = Descendant
+                        break
+                    end
+                end
+            end
         end
-        return Part and Part.Position
+        return Part and Part.Position, Part
     end
 
     local function sameID(Left, Right)
@@ -39,13 +55,18 @@ return function(Context)
         local function matches(Item)
             return Item.Name == State.Name and (Item:IsA("Tool") or Item:IsA("Model") or Item:IsA("BasePart"))
         end
-        if matches(Object) then return Object end
-        local Match
+        local Match = matches(Object) and Object or nil
         for _, Item in ipairs(Object:GetDescendants()) do
             if matches(Item) then
-                if not Match or Match:IsDescendantOf(Item) then
+                if not Match then
                     Match = Item
-                elseif not Item:IsDescendantOf(Match) then
+                elseif Match:IsDescendantOf(Item) then
+                    if not Match:IsA("Tool") then Match = Item end
+                elseif Item:IsDescendantOf(Match) then
+                    -- A same-name Model can wrap the actual dropped Tool.
+                    -- Keep that Tool's geometry, prompt and identity together.
+                    if Item:IsA("Tool") then Match = Item end
+                else
                     return nil, "multiple items in drop container"
                 end
             end
@@ -53,19 +74,32 @@ return function(Context)
         return Match, "item name did not match"
     end
 
+    local function pickupPrompt(Item)
+        local Prompt
+        for _, Candidate in ipairs(Item:GetDescendants()) do
+            if Candidate.Name == "ModulePrompt" and Candidate:IsA("ProximityPrompt") and itemOwns(Item, Candidate) then
+                if Prompt then return nil, "multiple pickup prompts on the item" end
+                Prompt = Candidate
+            end
+        end
+        return Prompt
+    end
+
     local function dropDetails(State, Object, AllowDisabled)
         if Object.Parent ~= State.Drops or State.Existing[Object] then return nil, "drop left its folder" end
         local Item, Reason = namedItem(State, Object)
         if not Item then return nil, Reason end
-        local Position = position(Item)
+        local Position, Part = position(Item)
         if not Position then return nil, "waiting for a physical part" end
         if (Position - State.Root.Position).Magnitude > 30 then return nil, "drop is out of reach" end
-        local Prompt = Item:FindFirstChild("ModulePrompt", true)
+        local Prompt, PromptReason = pickupPrompt(Item)
+        if PromptReason then return nil, PromptReason end
         if not Prompt and Item ~= Object then
             local Ancestor = Item.Parent
             while Ancestor and not Prompt do
                 -- A wrapper can own a direct prompt. An unrelated sibling item's
                 -- descendant prompt must never be borrowed for this item.
+                if Ancestor:IsA("Tool") then break end
                 Prompt = Ancestor:FindFirstChild("ModulePrompt")
                 if Ancestor == Object then break end
                 Ancestor = Ancestor.Parent
@@ -85,18 +119,18 @@ return function(Context)
                 if sameID(State.ID, ID) then ExactID = true else ConflictingID = true end
             end
         end
-        inspectID(Item)
-        local Node = Prompt
-        while Node and Node ~= State.Drops do
-            inspectID(Node)
-            if Node == Object then break end
-            Node = Node.Parent
+        for _, Start in ipairs({ Item, Prompt }) do
+            local Node = Start
+            while Node and Node ~= State.Drops do
+                inspectID(Node)
+                if Node == Object then break end
+                Node = Node.Parent
+            end
         end
-        local Handle = Item:FindFirstChild("Handle") or Item:FindFirstChildWhichIsA("BasePart", true)
-        inspectID(Handle)
-        inspectID(Object)
-        local SameInstance = Item == State.Tool or State.Tool:IsDescendantOf(Item)
-        if not SameInstance and ConflictingID then
+        inspectID(Part)
+        inspectID(Item:FindFirstChild("Handle"))
+        local SameInstance = Item == State.Tool
+        if ConflictingID then
             return nil, "drop ID conflicts with the requested item"
         end
         if State.Drops ~= State.RequestDrops and not SameInstance and not ExactID then
@@ -317,19 +351,31 @@ return function(Context)
         if not Message and State.UseRequested and not Returned then
             Message = "Infinite Items: item was not retained after use; preservation was not confirmed."
         end
-        local DurabilityChanged = false
-        if not Message and Returned and type(State.Durability) == "number" then
+        local DurabilityConfirmed = type(State.Durability) ~= "number"
+        if Returned and type(State.Durability) == "number" then
             local Remaining = Returned:GetAttribute("Durability")
-            if type(Remaining) == "number" and Remaining ~= State.Durability then
-                DurabilityChanged = true
-                Message = "Infinite Items: item durability changed during use; preservation was not confirmed."
+            DurabilityConfirmed = type(Remaining) == "number" and Remaining == State.Durability
+            local DurabilityMessage
+            if type(Remaining) ~= "number" then
+                DurabilityMessage = "returned item durability was not confirmed; preservation was not confirmed."
+            elseif not DurabilityConfirmed then
+                DurabilityMessage = "item durability changed during use; preservation was not confirmed."
+            end
+            if DurabilityMessage then
+                Message = Message and (Message .. " " .. DurabilityMessage) or ("Infinite Items: " .. DurabilityMessage)
             end
         end
         local UnlockObserved = resolved(State)
         if UnlockObserved then mark(State, "unlock-observed") end
         mark(State, "finished")
-        local Preserved = State.UseTriggered == true and State.UseCompleted == true and UnlockObserved
-            and Returned ~= nil and not DurabilityChanged and Message == nil
+        local Complete = State.UseRequested == true and State.UseTriggered == true and State.UseCompleted == true
+            and State.UseSucceeded == true and (not Context.RequireServiceTrigger or State.ServiceTriggered == true)
+            and State.DropRequested == true and State.DropCallAttempted == true and State.Drop ~= nil
+            and State.PickupCallAttempted == true and State.PickupCompleted == true and not State.RecoveryFailed
+        if not Message and State.UseRequested and not Complete then
+            Message = "Infinite Items: use, drop and pickup were not fully confirmed; preservation was not confirmed."
+        end
+        local Preserved = Complete and UnlockObserved and Returned ~= nil and DurabilityConfirmed and Message == nil
         local Location = "missing"
         if State.Tool.Parent == State.Character then Location = "equipped"
         elseif stillOwned(State) then Location = "inventory"
@@ -340,6 +386,7 @@ return function(Context)
             ServiceTriggered = State.ServiceTriggered == true,
             DropRequested = State.DropRequested == true, DropObserved = State.Drop ~= nil,
             DropCallAttempted = State.DropCallAttempted == true, DropStage = State.DropStage,
+            PickupCallAttempted = State.PickupCallAttempted == true, PickupCompleted = State.PickupCompleted == true,
             DropsFolderChanges = State.FolderChanges,
             UnlockObserved = UnlockObserved, ItemRecovered = Returned ~= nil, Message = Message,
             PreservationObserved = Preserved,
@@ -410,7 +457,10 @@ return function(Context)
             end
             Controller.Replaying = Prompt
             if Prompt == State.Prompt then State.PendingNativeHold = Prompt end
-            if Prompt ~= State.Prompt then mark(State, "pickup-sent") end
+            if Prompt ~= State.Prompt then
+                State.PickupCallAttempted = true
+                mark(State, "pickup-sent")
+            end
             local Result = table.pack(pcall(Context.FirePrompt, Prompt))
             if Controller.Active ~= State or State.WorkerToken ~= Token then return end
             State.Worker, State.WorkerToken, Controller.Replaying = nil, nil, nil
@@ -432,6 +482,7 @@ return function(Context)
         -- There is exactly one use attempt, before the drop. Recovery cannot
         -- queue another use against the returned one-use item.
         dispatch(State, State.Pickup, function(Ok)
+            State.PickupCompleted = true
             if not Ok then State.RecoveryFailed = true end
         end)
     end
@@ -618,16 +669,30 @@ return function(Context)
             Ancestor = Ancestor.Parent
         end
         self.Active = State
+        -- Initialization calls into game/UI code before its listener is owned.
+        -- A callback may finish this state or replace the current session.
+        local function initializing()
+            if self.Active ~= State or State.Cancelled then return false end
+            local Current = current(State)
+            local Enabled = Current and not self.Closing and Context.Enabled()
+            if self.Active ~= State or State.Cancelled then return false end
+            if not Enabled then self:Cancel(Current); return false end
+            return true
+        end
         if Context.Changed then pcall(Context.Changed) end
+        if not initializing() then return true end
         local Ok = pcall(function()
             Prompt:InputHoldEnd()
+            if not initializing() then return end
             -- Observe this exact prompt, not a global timer or another player's
             -- interaction. The original game callback sees the tool equipped.
-            State.UseConnection = Prompt.Triggered:Connect(function(Player)
+            local Connection = Prompt.Triggered:Connect(function(Player)
                 if Player == Context.Player then requestDrop(State) end
             end)
+            if not initializing() then Connection:Disconnect(); return end
+            State.UseConnection = Connection
             dispatch(State, Prompt, function(Fired)
-                State.UseCompleted = true
+                State.UseCompleted, State.UseSucceeded = true, Fired
                 mark(State, "use-returned")
                 if not Fired then
                     State.Warning = "Infinite Items: unlock input failed; preservation was not confirmed."
@@ -639,7 +704,7 @@ return function(Context)
             finish(State, "Infinite Items: could not prepare the unlock input; no drop was requested.")
             return false
         end
-        self:Step()
+        if self.Active == State then self:Step() end
         return true
     end
 
@@ -722,8 +787,16 @@ return function(Context)
             if State.Phase == "recovering" then
                 pickup(State)
                 if self.Active ~= State then return end
-                if recovered(State) then
-                    finish(State, State.Warning)
+                local Returned = recovered(State)
+                if Returned then
+                    -- Tool parenting and attributes can replicate separately.
+                    -- Verification shares the existing recovery deadline.
+                    local DurabilityPending = type(State.Durability) == "number"
+                        and type(Returned:GetAttribute("Durability")) ~= "number"
+                    local PickupPending = State.PickupCallAttempted and State.Worker ~= nil
+                    if Clock() >= State.Deadline or (not DurabilityPending and not PickupPending) then
+                        finish(State, State.Warning)
+                    end
                 elseif State.RecoveryFailed or Clock() >= State.Deadline then
                     local Message = State.FolderChanges > 0
                         and "Infinite Items: pickup was not confirmed after the Drops folder changed. Check the item's identity; the lock was not retried."
